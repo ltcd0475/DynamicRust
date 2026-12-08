@@ -65,6 +65,12 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    #[allow(dead_code)]
+    PauseSource {
+        pause_spotify: bool,
+        pause_browsers: bool,
+        clear_pin: bool,
+    },
 }
 
 enum MediaMsg {
@@ -665,6 +671,7 @@ fn execute_mpris_cmd(
                 }
             }
         }
+        MediaCommand::PauseSource { .. } => {}
     }
 }
 

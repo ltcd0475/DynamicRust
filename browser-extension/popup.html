@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rustamic Music Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    body {
+      margin: 0;
+      width: 300px;
+      padding: 14px;
+      background: #0d1320;
+      color: #f8fafc;
+      font-size: 14px;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      margin: 0 0 10px 0;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      color: rgba(255, 255, 255, 0.88);
+      margin-bottom: 10px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #64748b;
+      flex: none;
+    }
+    .dot.on {
+      background: #34d399;
+      outline: 2px solid rgba(255, 255, 255, 0.18);
+    }
+    .hint {
+      font-size: 14px;
+      line-height: 1.45;
+      color: rgba(255, 255, 255, 0.68);
+      margin: 0 0 12px 0;
+    }
+    button {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: rgba(56, 189, 248, 0.26);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 class="title">Rustamic Music Bridge</h1>
+    <div class="status-row">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Checking Rustamic (127.0.0.1:27182)...</span>
+    </div>
+    <p class="hint">
+      When connected, switching tracks on YouTube &amp; YouTube Music runs 100% silently in the background.
+    </p>
+    <button id="reconnectBtn" type="button">Reconnect</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -14,6 +14,35 @@ pub struct QuickApp {
     pub color: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecentTrack {
+    pub title: String,
+    pub artist: String,
+    pub duration_secs: f64,
+    pub spotify_id: Option<String>,
+    pub yt_video_id: Option<String>,
+    pub source: String, // "spotify" | "ytm" | "youtube" | ""
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlaylistStore {
+    pub loop_mode: bool,
+    pub shuffle: bool,
+    pub tracks: Vec<RecentTrack>,
+}
+
+impl Default for PlaylistStore {
+    fn default() -> Self {
+        Self {
+            loop_mode: true,
+            shuffle: false,
+            tracks: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -91,6 +120,10 @@ pub struct AppConfig {
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
+    pub search_hotkey: String,      // "alt+space" | "alt+s" | "ctrl+space" | "none"
+    pub search_music_target: String, // "auto" | "spotify" | "ytm" | "youtube"
+    pub spotify_client_id: String,  // optional OAuth PKCE Client ID for background S3 API
+    pub recent_tracks: Vec<RecentTrack>,
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -171,6 +204,10 @@ impl Default for AppConfig {
             notif_duration_ms: 5000,
             start_with_windows: false,
             language: "en".to_string(),
+            search_hotkey: "alt+space".to_string(),
+            search_music_target: "auto".to_string(),
+            spotify_client_id: String::new(),
+            recent_tracks: Vec::new(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),
@@ -277,4 +314,31 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+fn playlist_file_path() -> PathBuf {
+    config_file_path().with_file_name("playlist.json")
+}
+
+pub fn load_playlist() -> PlaylistStore {
+    let path = playlist_file_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() <= 524_288 {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<PlaylistStore>(&content) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    PlaylistStore::default()
+}
+
+pub fn save_playlist(pl: &PlaylistStore) -> Result<(), String> {
+    let path = playlist_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(pl).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
 }

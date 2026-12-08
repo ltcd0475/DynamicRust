@@ -64,6 +64,12 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    #[allow(dead_code)]
+    PauseSource {
+        pause_spotify: bool,
+        pause_browsers: bool,
+        clear_pin: bool,
+    },
 }
 
 enum MediaMsg {
@@ -554,7 +560,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
                 MediaCommand::Next => vec!["next-track".to_string()],
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
-                MediaCommand::SwitchSession(_) => return,
+                MediaCommand::SwitchSession(_) | MediaCommand::PauseSource { .. } => return,
             };
             let _ = Command::new(bin).args(&args).status();
             return;
@@ -576,7 +582,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         MediaCommand::Seek(pos) => {
             format!(r#"tell application "{app}" to set player position to {:.2}"#, pos.max(0.0))
         }
-        MediaCommand::SwitchSession(_) => return,
+        MediaCommand::SwitchSession(_) | MediaCommand::PauseSource { .. } => return,
     };
     let _ = run_osascript(&script);
 }

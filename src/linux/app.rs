@@ -513,6 +513,15 @@ impl CoreRuntime {
                 UiEffect::StartFileDragOut(path) => {
                     let _ = system::start_file_drag_out(&path);
                 }
+                UiEffect::SearchMusic { .. }
+                | UiEffect::PlaySearchedTrack { .. }
+                | UiEffect::QueueSearchedTrack(_)
+                | UiEffect::ApplySearchHotkey
+                | UiEffect::StartSpotifyOAuth
+                | UiEffect::DisconnectSpotifyOAuth
+                | UiEffect::OpenYtExtensionFolder
+                | UiEffect::SavePlaylist
+                | UiEffect::PauseBrowserExtension => {}
                 UiEffect::TrimRam => {
                     renderer.trim_gpu_memory();
                     perf::trim_process_working_set();
