@@ -6,11 +6,15 @@ use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
+use crate::search::{MusicTarget, MusicTrack};
 use crate::system::SystemStats;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod playlist;
+mod search_panel;
+
 pub const CANVAS_W: f32 = 640.0;
-pub const CANVAS_H: f32 = 460.0;
+pub const CANVAS_H: f32 = 620.0;
 pub const BOTTOM_PAD: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +57,13 @@ pub enum ExpandedPanel {
     Perf,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomListTab {
+    Recent,
+    Playlist,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldId {
     TargetFps,
@@ -91,6 +102,7 @@ pub enum SliderId {
     IslandScale,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum WidgetAction {
     MediaPrev,
@@ -164,6 +176,27 @@ pub enum WidgetAction {
     SpotifyConnect,
     SpotifyDisconnect,
     CopySpotifyUri,
+    FocusSearchBar,
+    ClearSearchQuery,
+    CycleSearchTarget,
+    PlaySearchTrack(usize),
+    #[allow(dead_code)]
+    QueueSearchTrack(usize),
+    SetSearchHotkey(&'static str),
+    PlayRecentTrack(usize),
+    ClearRecentTracks,
+    OpenYtExtensionDir,
+    CopyYtExtensionToken,
+    SetBottomListTab(BottomListTab),
+    AddSearchTrackToPlaylist(usize),
+    AddRecentTrackToPlaylist(usize),
+    PlayPlaylistTrack(usize),
+    MovePlaylistTrackUp(usize),
+    MovePlaylistTrackDown(usize),
+    RemovePlaylistTrack(usize),
+    TogglePlaylistShuffle,
+    TogglePlaylistLoop,
+    ClearPlaylist,
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -177,6 +210,7 @@ struct HitItem {
     action: WidgetAction,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub enum UiEffect {
     SaveConfig,
     RepositionWindow,
@@ -204,6 +238,21 @@ pub enum UiEffect {
     CopyText(String),
     SpotifyConnect,
     SpotifyDisconnect,
+    SearchMusic {
+        query: String,
+        target: MusicTarget,
+    },
+    PlaySearchedTrack {
+        track: MusicTrack,
+        target: MusicTarget,
+        from_playlist: bool,
+    },
+    #[allow(dead_code)]
+    QueueSearchedTrack(MusicTrack),
+    ApplySearchHotkey,
+    OpenYtExtensionFolder,
+    SavePlaylist,
+    PauseBrowserExtension,
 }
 
 #[derive(Default)]
@@ -341,6 +390,33 @@ pub struct UiState {
     shuffle_local: Option<bool>,
     repeat_local: Option<u8>,
 
+    // Always-visible Music Search bar & results state
+    pub search_focused: bool,
+    pub search_query: String,
+    pub search_selected: usize,
+    pub search_scroll: usize,
+    pub search_tracks: Vec<MusicTrack>,
+    pub search_loading: bool,
+    pub search_caret_phase: bool,
+    pub(super) search_caret_last_flip: Instant,
+    pub yt_ext_connected: bool,
+    pub recent_scroll: usize,
+    pub playlist: crate::config::PlaylistStore,
+    pub bottom_list_tab: BottomListTab,
+    pub playlist_scroll: usize,
+    pub playlist_active: bool,
+    pub playlist_index: usize,
+    pub playlist_launching_until: Option<Instant>,
+    pub playlist_matched_smtc: bool,
+    pub playlist_peak_pos_secs: f64,
+    playlist_mismatch_since: Option<Instant>,
+    playlist_last_advance_at: Option<Instant>,
+    playlist_shuffle_played: Vec<usize>,
+    pub playlist_history: Vec<usize>,
+    pending_playlist_effects: Vec<UiEffect>,
+    pub search_queued_flash_until: Option<Instant>,
+    pub search_flash_is_playlist: bool,
+
     // Live FPS measurement
     pub live_fps: u32,
     fps_frames: u32,
@@ -465,6 +541,31 @@ impl UiState {
             was_spotify_track: false,
             shuffle_local: None,
             repeat_local: None,
+            search_focused: false,
+            search_query: String::new(),
+            search_selected: 0,
+            search_scroll: 0,
+            search_tracks: Vec::new(),
+            search_loading: false,
+            search_caret_phase: true,
+            search_caret_last_flip: Instant::now(),
+            yt_ext_connected: false,
+            recent_scroll: 0,
+            playlist: crate::config::PlaylistStore::default(),
+            bottom_list_tab: BottomListTab::Recent,
+            playlist_scroll: 0,
+            playlist_active: false,
+            playlist_index: 0,
+            playlist_launching_until: None,
+            playlist_matched_smtc: false,
+            playlist_peak_pos_secs: 0.0,
+            playlist_mismatch_since: None,
+            playlist_last_advance_at: None,
+            playlist_shuffle_played: Vec::with_capacity(16),
+            playlist_history: Vec::with_capacity(16),
+            pending_playlist_effects: Vec::new(),
+            search_queued_flash_until: None,
+            search_flash_is_playlist: false,
             live_fps: 0,
             fps_frames: 0,
             fps_last_sample: Instant::now(),
@@ -1010,7 +1111,44 @@ impl UiState {
                     } else {
                         0.0
                     };
-                    let base_h = 164.0 * scale + lyrics_extra;
+                    let search_bar_extra = if cfg!(target_os = "windows") && !self.audio_picker_open {
+                        40.0 * scale
+                    } else {
+                        0.0
+                    };
+                    let dropdown_extra = if cfg!(target_os = "windows") && !self.audio_picker_open {
+                        if self.search_focused && !self.search_query.trim().is_empty() {
+                            let rows = if self.search_tracks.is_empty() {
+                                1
+                            } else {
+                                self.search_tracks.len().clamp(1, 4)
+                            };
+                            (rows as f32 * 33.0 + 5.0) * scale
+                        } else {
+                            match self.bottom_list_tab {
+                                BottomListTab::Recent => {
+                                    let n = self.visible_recent_indices().len();
+                                    if n > 0 || !self.playlist.tracks.is_empty() {
+                                        let rows = n.min(3);
+                                        if rows > 0 {
+                                            (rows as f32 * 32.0 + 25.0) * scale
+                                        } else {
+                                            24.0 * scale
+                                        }
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                BottomListTab::Playlist => {
+                                    let rows = self.playlist.tracks.len().clamp(1, 4);
+                                    (rows as f32 * 32.0 + 25.0) * scale
+                                }
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    let base_h = 164.0 * scale + lyrics_extra + search_bar_extra + dropdown_extra;
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
@@ -1191,6 +1329,10 @@ impl UiState {
             || lyric_animating
             || title_marquee_active
             || self.focused_field.is_some()
+            || (cfg!(target_os = "windows")
+                && self.expanded
+                && self.expanded_panel == ExpandedPanel::Media
+                && self.search_loading)
     }
 
     /// Returns the exact microseconds until the earliest one-shot UI deadline expires so the main loop
@@ -1218,6 +1360,18 @@ impl UiState {
             consider(self.notif_until);
         }
         consider(self.idle_trim_at);
+        consider(self.search_queued_flash_until);
+        if cfg!(target_os = "windows")
+            && self.expanded
+            && !self.settings_open
+            && !self.audio_picker_open
+            && self.expanded_panel == ExpandedPanel::Media
+            && self.search_focused
+        {
+            consider(Some(
+                self.search_caret_last_flip + std::time::Duration::from_millis(500),
+            ));
+        }
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
@@ -1407,6 +1561,7 @@ impl UiState {
                 self.collapse_at = None;
                 if !self.hovered
                     && !self.settings_open
+                    && !self.search_focused
                     && !self.config.keep_expanded
                     && self.active_slider.is_none()
                 {
@@ -1440,6 +1595,21 @@ impl UiState {
                 self.system_hud = None;
                 self.dirty = true;
             }
+        }
+        if let Some(until) = self.search_queued_flash_until {
+            if now >= until {
+                self.search_queued_flash_until = None;
+                self.dirty = true;
+            }
+        }
+        if cfg!(target_os = "windows")
+            && self.search_focused
+            && now.duration_since(self.search_caret_last_flip)
+                >= std::time::Duration::from_millis(500)
+        {
+            self.search_caret_last_flip = now;
+            self.search_caret_phase = !self.search_caret_phase;
+            self.dirty = true;
         }
 
         // Pomodoro Focus Timer (event-driven 1Hz tick — zero GPU spin when idle!)
@@ -1604,8 +1774,8 @@ impl UiState {
         self.hovered = false;
         self.hover_open_at = None;
 
-        // While Settings Studio is open, NEVER auto-collapse on cursor leave!
-        if self.settings_open || self.active_slider.is_some() {
+        // While Settings Studio, slider drag, or Search typing is active, NEVER auto-collapse on cursor leave!
+        if self.settings_open || self.active_slider.is_some() || self.search_focused {
             return;
         }
 
@@ -1735,6 +1905,89 @@ impl UiState {
         if media.repeat_mode != self.media.repeat_mode {
             self.repeat_local = Some(media.repeat_mode);
         }
+        if media.has_session && media.is_playing {
+            let t_clean = media.title.trim();
+            let t_low = t_clean.to_lowercase();
+            let generic_title = t_clean.is_empty()
+                || matches!(
+                    t_low.as_str(),
+                    "unknown"
+                        | "spotify"
+                        | "spotify free"
+                        | "youtube"
+                        | "youtube music"
+                        | "chrome"
+                        | "edge"
+                        | "media"
+                );
+            if !generic_title {
+                let raw_low = media.raw_app_id.to_ascii_lowercase();
+                let app_low = media.app_name.to_lowercase();
+                let tab_low = media
+                    .browser_tab_hint
+                    .as_ref()
+                    .map(|h| h.tab_title.to_lowercase())
+                    .unwrap_or_default();
+                let src = if raw_low.contains("spotify")
+                    || app_low.contains("spotify")
+                    || tab_low.contains("spotify")
+                {
+                    "spotify"
+                } else if app_low.contains("youtube music")
+                    || tab_low.contains("youtube music")
+                    || tab_low.contains("music.youtube.com")
+                {
+                    "ytm"
+                } else if app_low.contains("youtube")
+                    || tab_low.contains("youtube")
+                    || tab_low.contains("youtu.be")
+                {
+                    "youtube"
+                } else {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let is_browser = [
+                            "chrome", "msedge", "edge", "brave", "firefox", "opera", "vivaldi",
+                        ]
+                        .iter()
+                        .any(|b| raw_low.contains(b) || app_low.contains(b));
+                        if is_browser {
+                            match crate::browser_bridge::live_state()
+                                .map(|s| s.source)
+                                .as_deref()
+                            {
+                                Some("ytm") => "ytm",
+                                Some("youtube") => "youtube",
+                                Some("spotify_web") => "spotify",
+                                _ => "",
+                            }
+                        } else {
+                            ""
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        ""
+                    }
+                };
+                let tmp = MusicTrack {
+                    title: t_clean.to_string(),
+                    artist: media.artist.trim().to_string(),
+                    duration_secs: media.duration_secs,
+                    spotify_id: None,
+                    yt_video_id: media
+                        .browser_tab_hint
+                        .as_ref()
+                        .and_then(|h| h.video_id.clone()),
+                    source: MusicTarget::from_code(src),
+                };
+                if self.record_recent_track(&tmp, src) {
+                    self.pending_playlist_effects.push(UiEffect::SaveConfig);
+                }
+            }
+        }
+        let prev_dur = self.media.duration_secs;
+        self.update_playlist_on_media(&media, prev_dur, track_changed, now);
         self.media = media;
         if self.is_spotify_active() {
             self.was_spotify_track = true;
@@ -1802,13 +2055,53 @@ impl UiState {
             }
         }
 
+        let keep_search_focus = matches!(
+            clicked_widget,
+            Some((
+                _,
+                WidgetAction::FocusSearchBar
+                    | WidgetAction::ClearSearchQuery
+                    | WidgetAction::CycleSearchTarget
+                    | WidgetAction::PlaySearchTrack(_)
+                    | WidgetAction::QueueSearchTrack(_)
+                    | WidgetAction::ClearRecentTracks
+                    | WidgetAction::SetBottomListTab(_)
+                    | WidgetAction::AddSearchTrackToPlaylist(_)
+                    | WidgetAction::AddRecentTrackToPlaylist(_)
+                    | WidgetAction::MovePlaylistTrackUp(_)
+                    | WidgetAction::MovePlaylistTrackDown(_)
+                    | WidgetAction::RemovePlaylistTrack(_)
+                    | WidgetAction::TogglePlaylistShuffle
+                    | WidgetAction::TogglePlaylistLoop
+                    | WidgetAction::ClearPlaylist
+            ))
+        );
+        if self.search_focused && !keep_search_focus {
+            self.search_focused = false;
+            if !matches!(clicked_widget, Some((_, WidgetAction::FocusField(_)))) {
+                effects.push(UiEffect::SetFocusable(false));
+            }
+        }
+
         if let Some((rect, action)) = clicked_widget {
             match action {
-                WidgetAction::MediaPrev => effects.push(UiEffect::MediaCmd(MediaCommand::Previous)),
+                WidgetAction::MediaPrev => {
+                    if self.playlist_active && !self.playlist.tracks.is_empty() {
+                        self.advance_playlist_prev(&mut effects);
+                    } else {
+                        effects.push(UiEffect::MediaCmd(MediaCommand::Previous));
+                    }
+                }
                 WidgetAction::MediaToggle => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
                 }
-                WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaNext => {
+                    if self.playlist_active && !self.playlist.tracks.is_empty() {
+                        self.advance_playlist_next(true, &mut effects);
+                    } else {
+                        effects.push(UiEffect::MediaCmd(MediaCommand::Next));
+                    }
+                }
                 WidgetAction::MediaShuffle => {
                     let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
                     self.shuffle_local = Some(!cur);
@@ -2163,6 +2456,188 @@ impl UiState {
                         crate::spotify_auth::REDIRECT_URI.to_string(),
                     ));
                 }
+                WidgetAction::FocusSearchBar => {
+                    self.focused_field = None;
+                    self.search_focused = true;
+                    self.search_caret_phase = true;
+                    self.search_caret_last_flip = Instant::now();
+                    self.collapse_at = None;
+                    effects.push(UiEffect::SetFocusable(true));
+                    if self.search_query.trim().chars().count() >= 2
+                        && self.search_tracks.is_empty()
+                    {
+                        self.emit_music_search(&mut effects);
+                    }
+                }
+                WidgetAction::ClearSearchQuery => {
+                    self.search_query.clear();
+                    self.search_tracks.clear();
+                    self.search_selected = 0;
+                    self.search_scroll = 0;
+                    self.search_loading = false;
+                    self.search_focused = true;
+                    self.search_caret_phase = true;
+                    self.search_caret_last_flip = Instant::now();
+                    effects.push(UiEffect::SetFocusable(true));
+                    self.emit_music_search(&mut effects);
+                }
+                WidgetAction::CycleSearchTarget => {
+                    let next = MusicTarget::from_code(&self.config.search_music_target).next();
+                    self.config.search_music_target = next.as_code().to_string();
+                    effects.push(UiEffect::SaveConfig);
+                    if self.search_focused && self.search_query.trim().chars().count() >= 2 {
+                        self.emit_music_search(&mut effects);
+                    }
+                }
+                WidgetAction::PlaySearchTrack(idx) => {
+                    if let Some(track) = self.search_tracks.get(idx).cloned() {
+                        let target = self.resolve_search_track_target(&track);
+                        self.trigger_play_music_track(track, target, false, true, &mut effects);
+                    }
+                }
+                WidgetAction::PlayRecentTrack(real_idx) => {
+                    if let Some(rec) = self.config.recent_tracks.get(real_idx).cloned() {
+                        let (track, target) = self.resolve_recent_track(&rec);
+                        self.trigger_play_music_track(track, target, false, true, &mut effects);
+                    }
+                }
+                WidgetAction::ClearRecentTracks => {
+                    self.config.recent_tracks.clear();
+                    self.recent_scroll = 0;
+                    self.search_selected = 0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::OpenYtExtensionDir => {
+                    effects.push(UiEffect::OpenYtExtensionFolder);
+                }
+                WidgetAction::CopyYtExtensionToken => {
+                    effects.push(UiEffect::CopyText(
+                        crate::browser_bridge::bridge_token().to_string(),
+                    ));
+                }
+                WidgetAction::SetBottomListTab(tab) => {
+                    self.bottom_list_tab = tab;
+                    self.search_selected = 0;
+                }
+                WidgetAction::AddSearchTrackToPlaylist(idx) => {
+                    if let Some(track) = self.search_tracks.get(idx).cloned() {
+                        let target = self.resolve_search_track_target(&track);
+                        if self.add_to_playlist(&track, target.as_code()) {
+                            effects.push(UiEffect::SavePlaylist);
+                        }
+                    }
+                }
+                WidgetAction::AddRecentTrackToPlaylist(real_idx) => {
+                    if let Some(rec) = self.config.recent_tracks.get(real_idx).cloned() {
+                        let (track, target) = self.resolve_recent_track(&rec);
+                        if self.add_to_playlist(&track, target.as_code()) {
+                            effects.push(UiEffect::SavePlaylist);
+                        }
+                    }
+                }
+                WidgetAction::PlayPlaylistTrack(idx) => {
+                    self.playlist_shuffle_played.clear();
+                    self.start_playlist_at(idx, true, true, &mut effects);
+                }
+                WidgetAction::MovePlaylistTrackUp(idx) => {
+                    if idx > 0 && idx < self.playlist.tracks.len() {
+                        self.playlist.tracks.swap(idx - 1, idx);
+                        if self.playlist_active {
+                            if self.playlist_index == idx {
+                                self.playlist_index = idx - 1;
+                            } else if self.playlist_index == idx - 1 {
+                                self.playlist_index = idx;
+                            }
+                        }
+                        self.adjust_shuffle_played_on_swap(idx - 1, idx);
+                        if self.search_selected == idx {
+                            self.search_selected = idx - 1;
+                        } else if self.search_selected == idx - 1 {
+                            self.search_selected = idx;
+                        }
+                        self.playlist_history.clear();
+                        effects.push(UiEffect::SavePlaylist);
+                    }
+                }
+                WidgetAction::MovePlaylistTrackDown(idx) => {
+                    if idx + 1 < self.playlist.tracks.len() {
+                        self.playlist.tracks.swap(idx, idx + 1);
+                        if self.playlist_active {
+                            if self.playlist_index == idx {
+                                self.playlist_index = idx + 1;
+                            } else if self.playlist_index == idx + 1 {
+                                self.playlist_index = idx;
+                            }
+                        }
+                        self.adjust_shuffle_played_on_swap(idx, idx + 1);
+                        if self.search_selected == idx {
+                            self.search_selected = idx + 1;
+                        } else if self.search_selected == idx + 1 {
+                            self.search_selected = idx;
+                        }
+                        self.playlist_history.clear();
+                        effects.push(UiEffect::SavePlaylist);
+                    }
+                }
+                WidgetAction::RemovePlaylistTrack(idx) => {
+                    if idx < self.playlist.tracks.len() {
+                        self.playlist.tracks.remove(idx);
+                        if self.playlist_active {
+                            if self.playlist_index == idx {
+                                self.playlist_active = false;
+                                self.playlist_launching_until = None;
+                                self.playlist_mismatch_since = None;
+                            } else if idx < self.playlist_index {
+                                self.playlist_index -= 1;
+                            }
+                        }
+                        self.adjust_shuffle_played_on_remove(idx);
+                        let max_scroll = self.playlist.tracks.len().saturating_sub(4);
+                        self.playlist_scroll = self.playlist_scroll.min(max_scroll);
+                        if !self.playlist.tracks.is_empty() {
+                            self.search_selected =
+                                self.search_selected.min(self.playlist.tracks.len() - 1);
+                        } else {
+                            self.search_selected = 0;
+                        }
+                        self.playlist_history.clear();
+                        effects.push(UiEffect::SavePlaylist);
+                    }
+                }
+                WidgetAction::TogglePlaylistShuffle => {
+                    self.playlist.shuffle = !self.playlist.shuffle;
+                    self.playlist_shuffle_played.clear();
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::TogglePlaylistLoop => {
+                    self.playlist.loop_mode = !self.playlist.loop_mode;
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::ClearPlaylist => {
+                    self.playlist.tracks.clear();
+                    self.playlist_active = false;
+                    self.playlist_index = 0;
+                    self.playlist_scroll = 0;
+                    self.playlist_launching_until = None;
+                    self.playlist_mismatch_since = None;
+                    self.playlist_shuffle_played.clear();
+                    self.playlist_history.clear();
+                    self.search_selected = 0;
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::QueueSearchTrack(idx) => {
+                    if let Some(track) = self.search_tracks.get(idx).cloned() {
+                        self.search_flash_is_playlist = false;
+                        self.search_queued_flash_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(1600));
+                        effects.push(UiEffect::QueueSearchedTrack(track));
+                    }
+                }
+                WidgetAction::SetSearchHotkey(hk) => {
+                    self.config.search_hotkey = hk.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                    effects.push(UiEffect::ApplySearchHotkey);
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -2229,7 +2704,67 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
+        } else if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Media
+            && !self.audio_picker_open
+            && self.search_focused
+            && self.search_tracks.len() > 4
+            && delta != 0
+        {
+            let max_scroll = self.search_tracks.len().saturating_sub(4);
+            if delta < 0 {
+                self.search_scroll = (self.search_scroll + 1).min(max_scroll);
+            } else {
+                self.search_scroll = self.search_scroll.saturating_sub(1);
+            }
+            self.dirty = true;
         } else if self.show_now_playing() && !self.audio_picker_open {
+            let over_bottom_widget = self.expanded_panel == ExpandedPanel::Media
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::PlayRecentTrack(_)
+                            | WidgetAction::AddRecentTrackToPlaylist(_)
+                            | WidgetAction::PlayPlaylistTrack(_)
+                            | WidgetAction::MovePlaylistTrackUp(_)
+                            | WidgetAction::MovePlaylistTrackDown(_)
+                            | WidgetAction::RemovePlaylistTrack(_)
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+            let empty_search = self.search_focused && self.search_query.trim().is_empty();
+            if self.expanded_panel == ExpandedPanel::Media
+                && (empty_search || over_bottom_widget)
+                && delta != 0
+            {
+                match self.bottom_list_tab {
+                    BottomListTab::Recent => {
+                        let recent_len = self.visible_recent_indices().len();
+                        if recent_len > 3 {
+                            let max_scroll = recent_len.saturating_sub(3);
+                            if delta < 0 {
+                                self.recent_scroll = (self.recent_scroll + 1).min(max_scroll);
+                            } else {
+                                self.recent_scroll = self.recent_scroll.saturating_sub(1);
+                            }
+                            self.dirty = true;
+                            return effects;
+                        }
+                    }
+                    BottomListTab::Playlist => {
+                        let pl_len = self.playlist.tracks.len();
+                        if pl_len > 4 {
+                            let max_scroll = pl_len.saturating_sub(4);
+                            if delta < 0 {
+                                self.playlist_scroll = (self.playlist_scroll + 1).min(max_scroll);
+                            } else {
+                                self.playlist_scroll = self.playlist_scroll.saturating_sub(1);
+                            }
+                            self.dirty = true;
+                            return effects;
+                        }
+                    }
+                }
+            }
             let over_volume = self.expanded_panel == ExpandedPanel::Media
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -2265,8 +2800,258 @@ impl UiState {
         effects
     }
 
+    pub fn on_key_down(&mut self, vk: u32, ctrl: bool, shift: bool) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        if !cfg!(target_os = "windows") || !self.search_focused {
+            return effects;
+        }
+        let query_empty = self.search_query.trim().is_empty();
+        match vk {
+            0x26 => {
+                // VK_UP
+                if !query_empty && !self.search_tracks.is_empty() {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                    if self.search_selected < self.search_scroll {
+                        self.search_scroll = self.search_selected;
+                    }
+                    self.dirty = true;
+                } else if query_empty {
+                    match self.bottom_list_tab {
+                        BottomListTab::Recent => {
+                            let vis_len = self.visible_recent_indices().len();
+                            if vis_len > 0 {
+                                self.search_selected =
+                                    self.search_selected.min(vis_len - 1).saturating_sub(1);
+                                if self.search_selected < self.recent_scroll {
+                                    self.recent_scroll = self.search_selected;
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        BottomListTab::Playlist => {
+                            let pl_len = self.playlist.tracks.len();
+                            if pl_len > 0 {
+                                self.search_selected =
+                                    self.search_selected.min(pl_len - 1).saturating_sub(1);
+                                if self.search_selected < self.playlist_scroll {
+                                    self.playlist_scroll = self.search_selected;
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            0x28 => {
+                // VK_DOWN
+                if !query_empty && !self.search_tracks.is_empty() {
+                    let max_idx = self.search_tracks.len() - 1;
+                    self.search_selected = (self.search_selected + 1).min(max_idx);
+                    if self.search_selected >= self.search_scroll + 4 {
+                        self.search_scroll = self.search_selected - 3;
+                    }
+                    self.dirty = true;
+                } else if query_empty {
+                    match self.bottom_list_tab {
+                        BottomListTab::Recent => {
+                            let vis_len = self.visible_recent_indices().len();
+                            if vis_len > 0 {
+                                let max_idx = vis_len - 1;
+                                self.search_selected = (self.search_selected + 1).min(max_idx);
+                                if self.search_selected >= self.recent_scroll + 3 {
+                                    self.recent_scroll = self.search_selected - 2;
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        BottomListTab::Playlist => {
+                            let pl_len = self.playlist.tracks.len();
+                            if pl_len > 0 {
+                                let max_idx = pl_len - 1;
+                                self.search_selected = (self.search_selected + 1).min(max_idx);
+                                if self.search_selected >= self.playlist_scroll + 4 {
+                                    self.playlist_scroll = self.search_selected - 3;
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            0x09 => {
+                // VK_TAB: cycle target
+                let next = MusicTarget::from_code(&self.config.search_music_target).next();
+                self.config.search_music_target = next.as_code().to_string();
+                effects.push(UiEffect::SaveConfig);
+                if self.search_query.trim().chars().count() >= 2 {
+                    self.emit_music_search(&mut effects);
+                }
+                self.dirty = true;
+            }
+            0x0D => {
+                // VK_RETURN
+                if !query_empty {
+                    if let Some(track) = self.search_tracks.get(self.search_selected).cloned() {
+                        let target = self.resolve_search_track_target(&track);
+                        if shift {
+                            if self.add_to_playlist(&track, target.as_code()) {
+                                effects.push(UiEffect::SavePlaylist);
+                            }
+                        } else {
+                            self.trigger_play_music_track(
+                                track,
+                                target,
+                                false,
+                                true,
+                                &mut effects,
+                            );
+                        }
+                        self.dirty = true;
+                    }
+                } else {
+                    match self.bottom_list_tab {
+                        BottomListTab::Recent => {
+                            let vis_recent = self.visible_recent_indices();
+                            if !vis_recent.is_empty() {
+                                let sel = self.search_selected.min(vis_recent.len() - 1);
+                                let real_idx = vis_recent[sel];
+                                if let Some(rec) = self.config.recent_tracks.get(real_idx).cloned()
+                                {
+                                    let (track, target) = self.resolve_recent_track(&rec);
+                                    if shift {
+                                        if self.add_to_playlist(&track, target.as_code()) {
+                                            effects.push(UiEffect::SavePlaylist);
+                                        }
+                                    } else {
+                                        self.trigger_play_music_track(
+                                            track,
+                                            target,
+                                            false,
+                                            true,
+                                            &mut effects,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        BottomListTab::Playlist => {
+                            if !self.playlist.tracks.is_empty() {
+                                let sel = self.search_selected.min(self.playlist.tracks.len() - 1);
+                                self.playlist_shuffle_played.clear();
+                                self.start_playlist_at(sel, true, true, &mut effects);
+                            }
+                        }
+                    }
+                }
+            }
+            0x1B => {
+                // VK_ESCAPE
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.search_tracks.clear();
+                    self.search_selected = 0;
+                    self.search_scroll = 0;
+                    self.search_loading = false;
+                    self.search_caret_phase = true;
+                    self.search_caret_last_flip = Instant::now();
+                    self.emit_music_search(&mut effects);
+                } else {
+                    self.search_focused = false;
+                    if !self.hovered && !self.config.keep_expanded {
+                        self.expanded = false;
+                        self.idle_trim_at =
+                            Some(Instant::now() + std::time::Duration::from_millis(1200));
+                    }
+                    effects.push(UiEffect::SetFocusable(false));
+                }
+                self.dirty = true;
+            }
+            0x56 if ctrl => {
+                // Ctrl+V
+                if let Some(clip) = crate::search::get_clipboard_text() {
+                    let clean: String = clip
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(100)
+                        .collect();
+                    if !clean.is_empty() {
+                        for c in clean.chars() {
+                            if self.search_query.chars().count() < 100 {
+                                self.search_query.push(c);
+                            }
+                        }
+                        self.search_selected = 0;
+                        self.search_scroll = 0;
+                        self.search_caret_phase = true;
+                        self.search_caret_last_flip = Instant::now();
+                        self.emit_music_search(&mut effects);
+                        self.dirty = true;
+                    }
+                }
+            }
+            0x41 if ctrl => {
+                // Ctrl+A -> clear query fast
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.search_selected = 0;
+                    self.search_scroll = 0;
+                    self.search_caret_phase = true;
+                    self.search_caret_last_flip = Instant::now();
+                    self.emit_music_search(&mut effects);
+                    self.dirty = true;
+                }
+            }
+            0x08 if ctrl => {
+                // Ctrl+Backspace -> delete last word
+                while self.search_query.ends_with(' ') {
+                    self.search_query.pop();
+                }
+                while let Some(c) = self.search_query.chars().next_back() {
+                    if c == ' ' {
+                        break;
+                    }
+                    self.search_query.pop();
+                }
+                self.search_selected = 0;
+                self.search_scroll = 0;
+                self.search_caret_phase = true;
+                self.search_caret_last_flip = Instant::now();
+                self.emit_music_search(&mut effects);
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        effects
+    }
+
     pub fn on_char(&mut self, ch: char) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if cfg!(target_os = "windows") && self.search_focused {
+            if matches!(ch, '\r' | '\n' | '\x1b' | '\t' | '\x7f') {
+                return effects;
+            }
+            if ch == '\x08' {
+                if self.search_query.pop().is_some() {
+                    self.search_selected = 0;
+                    self.search_scroll = 0;
+                    self.search_caret_phase = true;
+                    self.search_caret_last_flip = Instant::now();
+                    self.emit_music_search(&mut effects);
+                    self.dirty = true;
+                }
+                return effects;
+            }
+            if !ch.is_control() && self.search_query.chars().count() < 100 {
+                self.search_query.push(ch);
+                self.search_selected = 0;
+                self.search_scroll = 0;
+                self.search_caret_phase = true;
+                self.search_caret_last_flip = Instant::now();
+                self.emit_music_search(&mut effects);
+                self.dirty = true;
+            }
+            return effects;
+        }
         let Some(field) = self.focused_field else {
             return effects;
         };
@@ -6140,6 +6925,22 @@ impl UiState {
             },
         });
 
+        #[cfg(target_os = "windows")]
+        if !self.audio_picker_open {
+            self.draw_media_search_and_lists(
+                r,
+                cx + pad_x,
+                ctrl_y + 25.0 * s,
+                (cw - pad_x - pad_r).max(120.0),
+                s,
+                family,
+                fscale,
+                base_w,
+                crisp,
+                accent,
+            );
+        }
+
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
@@ -7917,6 +8718,83 @@ impl UiState {
                     base_w,
                     crisp,
                 );
+
+                #[cfg(target_os = "windows")]
+                {
+                    let hk = self.config.search_hotkey.clone();
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.search_hotkey_title,
+                        tr.search_hotkey_sub,
+                        &[
+                            (
+                                "Alt+Shift+Space",
+                                hk == "alt+shift+space" || hk == "alt+space",
+                                WidgetAction::SetSearchHotkey("alt+shift+space"),
+                            ),
+                            (
+                                "Alt+S",
+                                hk == "alt+s",
+                                WidgetAction::SetSearchHotkey("alt+s"),
+                            ),
+                            (
+                                "Ctrl+Space",
+                                hk == "ctrl+space",
+                                WidgetAction::SetSearchHotkey("ctrl+space"),
+                            ),
+                            (tr.hotkey_off, hk == "none", WidgetAction::SetSearchHotkey("none")),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // Unified Browser Bridge Extension (Shuffle/Repeat/Like + silent YT/YTM switch)
+                    let ext_sub = if self.yt_ext_connected {
+                        tr.yt_ext_sub_ok
+                    } else {
+                        tr.yt_ext_sub_off
+                    };
+                    let ext_col = if self.yt_ext_connected {
+                        Rgba::u8(52, 211, 153, 1.0)
+                    } else {
+                        accent
+                    };
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.yt_ext_title,
+                        ext_sub,
+                        &[
+                            (
+                                tr.yt_ext_open_dir,
+                                self.yt_ext_connected,
+                                WidgetAction::OpenYtExtensionDir,
+                            ),
+                            (
+                                tr.yt_ext_copy_token,
+                                false,
+                                WidgetAction::CopyYtExtensionToken,
+                            ),
+                        ],
+                        ext_col,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 // Reset row
                 let rrow_h = 46.0;
@@ -10249,5 +11127,350 @@ mod tests {
         let (_w, h, _r) = ui.target_size();
         // 2 * 16.128 + 22.0 = ~54 DIP (ample room for Vietnamese descenders & dot-below diacritics)
         assert!(h >= 52.0, "expected >= 52.0 DIP for 2-subline lyric pill, got {h}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bottom_search_bar_handles_unicode_input_navigation_and_hover_guard() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let open_fx = ui.open_music_search();
+        assert!(ui.expanded);
+        assert!(ui.search_focused);
+        assert!(open_fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(true))));
+
+        // Hover leave must NOT collapse while user is typing in the search bar
+        ui.on_hover_leave();
+        assert!(ui.expanded);
+        assert!(ui.search_focused);
+
+        // Caret blink uses 500ms wakeup deadline, NOT full-FPS continuous animation once spring settles
+        for _ in 0..80 {
+            let _ = ui.tick(0.05);
+        }
+        assert!(!ui.is_spring_moving());
+        assert!(!ui.is_animating());
+        let dl_us = ui.next_deadline_us().unwrap_or(u64::MAX);
+        assert!(dl_us <= 500_500);
+
+        // Vietnamese Unicode typing triggers SearchMusic
+        for ch in "Đáng Ra".chars() {
+            let fx = ui.on_char(ch);
+            assert!(fx.iter().any(|e| matches!(e, UiEffect::SearchMusic { .. })));
+        }
+        assert_eq!(ui.search_query, "Đáng Ra");
+
+        ui.search_tracks = vec![
+            MusicTrack {
+                title: "Đáng Ra Anh Không Nên".to_string(),
+                artist: "Đạt G".to_string(),
+                duration_secs: 235.0,
+                spotify_id: None,
+                yt_video_id: Some("nXyykHsgkkA".to_string()),
+                source: MusicTarget::YouTubeMusic,
+            },
+            MusicTrack {
+                title: "Bánh Mì Không".to_string(),
+                artist: "Đạt G".to_string(),
+                duration_secs: 244.0,
+                spotify_id: None,
+                yt_video_id: Some("bbbbbbbbbbb".to_string()),
+                source: MusicTarget::YouTubeMusic,
+            },
+        ];
+        let _ = ui.on_key_down(0x28, false, false); // VK_DOWN
+        assert_eq!(ui.search_selected, 1);
+
+        let enter_fx = ui.on_key_down(0x0D, false, false); // VK_RETURN
+        assert!(!ui.search_focused);
+        assert!(!ui.expanded);
+        assert!(enter_fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlaySearchedTrack { track, .. } if track.title == "Bánh Mì Không"
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn recent_tracks_record_dedup_filter_active_and_click_to_play() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        for i in 1..=10 {
+            let t = MusicTrack {
+                title: format!("Song {i}"),
+                artist: format!("Artist {i}"),
+                duration_secs: 200.0 + i as f64,
+                spotify_id: None,
+                yt_video_id: Some(format!("vid_{i:07}")),
+                source: MusicTarget::YouTubeMusic,
+            };
+            assert!(ui.record_recent_track(&t, "ytm"));
+        }
+        assert_eq!(ui.config.recent_tracks.len(), 8);
+        assert_eq!(ui.config.recent_tracks[0].title, "Song 10");
+
+        let dup = MusicTrack {
+            title: "Song 5".to_string(),
+            artist: "Artist 5".to_string(),
+            duration_secs: 0.0,
+            spotify_id: Some("sp5".to_string()),
+            yt_video_id: None,
+            source: MusicTarget::Spotify,
+        };
+        assert!(ui.record_recent_track(&dup, "spotify"));
+        assert_eq!(ui.config.recent_tracks.len(), 8);
+        assert_eq!(ui.config.recent_tracks[0].title, "Song 5");
+        assert_eq!(ui.config.recent_tracks[0].spotify_id.as_deref(), Some("sp5"));
+        assert_eq!(ui.config.recent_tracks[0].yt_video_id.as_deref(), Some("vid_0000005"));
+
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song 5".to_string();
+        ui.media.artist = "Artist 5".to_string();
+        let vis = ui.visible_recent_indices();
+        assert_eq!(vis.len(), 7);
+        assert_eq!(ui.config.recent_tracks[vis[0]].title, "Song 10");
+        assert_eq!(ui.config.recent_tracks[vis[1]].title, "Song 9");
+
+        let _ = ui.open_music_search();
+        let _ = ui.on_key_down(0x28, false, false);
+        let fx = ui.on_key_down(0x0D, false, false);
+        assert!(!ui.expanded);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlaySearchedTrack { track, target, from_playlist }
+                if track.title == "Song 9"
+                    && *target == MusicTarget::YouTubeMusic
+                    && !*from_playlist
+        )));
+    }
+
+    #[test]
+    fn cross_source_playlist_add_reorder_auto_advance_handoff_and_outside_disarm() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let sp_track = MusicTrack {
+            title: "Track S".to_string(),
+            artist: "Artist S".to_string(),
+            duration_secs: 200.0,
+            spotify_id: Some("sp22222222222222222222".to_string()),
+            yt_video_id: None,
+            source: MusicTarget::Spotify,
+        };
+        let yt_track = MusicTrack {
+            title: "Track Y (Live)".to_string(),
+            artist: "Artist Y".to_string(),
+            duration_secs: 240.0,
+            spotify_id: None,
+            yt_video_id: Some("aaaaaaaaaaa".to_string()),
+            source: MusicTarget::YouTubeMusic,
+        };
+
+        assert!(ui.add_to_playlist(&sp_track, "spotify"));
+        assert!(!ui.add_to_playlist(&sp_track, "spotify"));
+        assert!(ui.add_to_playlist(&yt_track, "ytm"));
+        assert_eq!(ui.playlist.tracks.len(), 2);
+
+        let mut fx = Vec::new();
+        ui.start_playlist_at(0, true, true, &mut fx);
+        assert!(ui.playlist_active);
+        assert_eq!(ui.playlist_index, 0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::MediaCmd(MediaCommand::PauseSource {
+                pause_spotify: false,
+                pause_browsers: true,
+                ..
+            })
+        )));
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, UiEffect::PauseBrowserExtension)));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlaySearchedTrack {
+                target: MusicTarget::Spotify,
+                from_playlist: true,
+                ..
+            }
+        )));
+
+        ui.bottom_list_tab = BottomListTab::Playlist;
+        ui.playlist.tracks.swap(0, 1);
+        ui.playlist_index = 1;
+        assert_eq!(ui.playlist.tracks[0].title, "Track Y (Live)");
+        assert_eq!(ui.playlist.tracks[1].title, "Track S");
+
+        ui.playlist.tracks.swap(0, 1);
+        ui.playlist_index = 0;
+
+        let mut sp_playing = MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: "Track S".to_string(),
+            artist: "Artist S".to_string(),
+            app_name: "Spotify".to_string(),
+            duration_secs: 200.0,
+            position_secs: 196.5,
+            has_valid_position: true,
+            ..Default::default()
+        };
+        ui.on_media_update(sp_playing.clone());
+        assert!(ui.playlist_matched_smtc);
+        assert!(!ui.take_pending_playlist_effects().iter().any(|e| matches!(
+            e,
+            UiEffect::PlaySearchedTrack { .. } | UiEffect::MediaCmd(_)
+        )));
+
+        ui.expanded = true;
+        ui.search_focused = true;
+        ui.search_query = "lofi".to_string();
+
+        sp_playing.is_playing = false;
+        sp_playing.position_secs = 0.0;
+        ui.on_media_update(sp_playing);
+        let adv_fx = ui.take_pending_playlist_effects();
+        assert_eq!(ui.playlist_index, 1);
+        assert!(ui.playlist_active);
+        assert!(ui.expanded);
+        assert_eq!(ui.search_query, "lofi");
+        assert!(adv_fx.iter().any(|e| matches!(
+            e,
+            UiEffect::MediaCmd(MediaCommand::PauseSource {
+                pause_spotify: true,
+                pause_browsers: false,
+                ..
+            })
+        )));
+        assert!(adv_fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlaySearchedTrack {
+                track,
+                target: MusicTarget::YouTubeMusic,
+                from_playlist: true
+            } if track.title == "Track Y (Live)"
+        )));
+
+        ui.on_media_update(MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: "Track Y (Live)".to_string(),
+            artist: "Artist Y".to_string(),
+            app_name: "Chrome".to_string(),
+            duration_secs: 240.0,
+            position_secs: 10.0,
+            has_valid_position: true,
+            ..Default::default()
+        });
+        assert!(ui.playlist_matched_smtc);
+
+        ui.playlist.tracks.push(crate::config::RecentTrack {
+            title: "Track Y2".to_string(),
+            artist: "Artist Y2".to_string(),
+            duration_secs: 210.0,
+            spotify_id: None,
+            yt_video_id: Some("bbbbbbbbbbb".to_string()),
+            source: "ytm".to_string(),
+        });
+        assert!(!ui.on_playlist_track_ended(Some("aaaaaaaaaaa")).is_empty());
+        assert_eq!(ui.playlist_index, 2);
+        let dup_ended = ui.on_playlist_track_ended(Some("aaaaaaaaaaa"));
+        assert!(dup_ended.is_empty());
+        assert_eq!(ui.playlist_index, 2);
+
+        ui.on_media_update(MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: "Track Y2".to_string(),
+            artist: "Artist Y2".to_string(),
+            app_name: "Chrome".to_string(),
+            duration_secs: 210.0,
+            position_secs: 15.0,
+            has_valid_position: true,
+            ..Default::default()
+        });
+        assert!(ui.playlist_matched_smtc);
+        assert!(ui.playlist_active);
+
+        ui.on_media_update(MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: "Unrelated Manual Video".to_string(),
+            artist: "Someone".to_string(),
+            app_name: "Chrome".to_string(),
+            duration_secs: 180.0,
+            position_secs: 4.0,
+            has_valid_position: true,
+            ..Default::default()
+        });
+        assert!(!ui.playlist_active);
+    }
+
+    #[test]
+    fn playlist_shuffle_honors_loop_mode_false() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        for (idx, vid) in ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(ui.add_to_playlist(
+                &MusicTrack {
+                    title: format!("Shuffle {idx}"),
+                    artist: "Artist".to_string(),
+                    duration_secs: 180.0,
+                    spotify_id: None,
+                    yt_video_id: Some(vid.to_string()),
+                    source: MusicTarget::YouTubeMusic,
+                },
+                "ytm",
+            ));
+        }
+        ui.playlist.shuffle = true;
+        ui.playlist.loop_mode = false;
+
+        let mut fx = Vec::new();
+        ui.start_playlist_at(0, true, true, &mut fx);
+        let mut seen = vec![ui.playlist_index];
+        for _ in 0..2 {
+            let mut step_fx = Vec::new();
+            ui.advance_playlist_next(false, &mut step_fx);
+            assert!(ui.playlist_active);
+            seen.push(ui.playlist_index);
+        }
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2]);
+
+        let mut end_fx = Vec::new();
+        ui.advance_playlist_next(false, &mut end_fx);
+        assert!(!ui.playlist_active);
     }
 }

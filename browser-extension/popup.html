@@ -13,14 +13,14 @@
     }
     body {
       margin: 0;
-      width: 312px;
+      width: 320px;
       padding: 12px;
       background:
         radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.24), transparent 52%),
         radial-gradient(circle at 86% 88%, rgba(34, 197, 94, 0.18), transparent 55%),
         linear-gradient(155deg, #090e1a 0%, #0e172a 55%, #0a101f 100%);
       color: #f8fafc;
-      font-size: 13px;
+      font-size: 14px;
       overflow: hidden;
     }
     .glass-card {
@@ -65,7 +65,7 @@
       flex: none;
     }
     .title {
-      font-size: 14px;
+      font-size: 15px;
       font-weight: 700;
       letter-spacing: 0.15px;
       white-space: nowrap;
@@ -76,7 +76,7 @@
       gap: 6px;
       padding: 4px 9px;
       border-radius: 999px;
-      font-size: 11px;
+      font-size: 14px;
       font-weight: 600;
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.14);
@@ -111,7 +111,6 @@
     }
     .status-pill.is-connected .dot {
       background: #22c55e;
-      box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
     }
     .status-pill.is-connecting .dot {
       background: #38bdf8;
@@ -141,14 +140,14 @@
     }
     .connect-bar-fill {
       height: 100%;
-      width: 45%;
+      width: 100%;
       border-radius: inherit;
-      background: linear-gradient(90deg, transparent, #38bdf8, #22c55e, transparent);
-      animation: shimmer 1.1s ease-in-out infinite;
+      background: linear-gradient(90deg, rgba(56, 189, 248, 0.25), #38bdf8, #22c55e, rgba(34, 197, 94, 0.25));
+      animation: connect-pulse 1.2s ease-in-out infinite;
     }
     .hint {
       color: rgba(255, 255, 255, 0.72);
-      font-size: 12px;
+      font-size: 14px;
       line-height: 1.45;
       margin: 0 0 11px 0;
     }
@@ -159,9 +158,9 @@
       margin-bottom: 13px;
     }
     .site-chip {
-      font-size: 11px;
+      font-size: 14px;
       font-weight: 500;
-      padding: 3px 8px;
+      padding: 3px 9px;
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.07);
       border: 1px solid rgba(255, 255, 255, 0.12);
@@ -169,7 +168,7 @@
     }
     .btn {
       width: 100%;
-      height: 34px;
+      height: 36px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -179,7 +178,7 @@
       background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.07));
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
       color: #f8fafc;
-      font-size: 12.5px;
+      font-size: 14px;
       font-weight: 600;
       cursor: pointer;
       transition: transform 0.12s ease, background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
@@ -205,6 +204,48 @@
       border-color: rgba(245, 158, 11, 0.45);
       color: #fcd34d;
     }
+    .token-row {
+      display: none;
+      margin-top: 10px;
+      gap: 6px;
+      align-items: center;
+    }
+    .token-row.visible {
+      display: flex;
+    }
+    .token-input {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(0, 0, 0, 0.28);
+      color: #f8fafc;
+      font-size: 14px;
+      outline: none;
+    }
+    .token-save {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.12);
+      color: #f8fafc;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .token-toggle {
+      display: inline-block;
+      margin-top: 8px;
+      background: none;
+      border: none;
+      padding: 0;
+      color: rgba(255, 255, 255, 0.62);
+      font-size: 14px;
+      cursor: pointer;
+    }
     .spinner {
       width: 13px;
       height: 13px;
@@ -224,9 +265,15 @@
       0% { transform: scale(0.75); opacity: 0.85; }
       100% { transform: scale(1.9); opacity: 0; }
     }
-    @keyframes shimmer {
-      0% { transform: translateX(-110%); }
-      100% { transform: translateX(240%); }
+    @keyframes connect-pulse {
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
     }
   </style>
 </head>
@@ -247,7 +294,7 @@
       <div class="connect-bar-fill"></div>
     </div>
 
-    <p class="hint">Syncs Shuffle, Repeat &amp; Like with Rustamic Dynamic Island in real time.</p>
+    <p class="hint">Syncs Shuffle, Repeat, Like &amp; background YouTube playback with Rustamic.</p>
 
     <div class="sites">
       <span class="site-chip">YouTube</span>
@@ -260,6 +307,12 @@
       <span class="spinner"></span>
       <span id="btnLabel">Reconnect</span>
     </button>
+
+    <button id="toggleTokenBtn" class="token-toggle" type="button">Bridge Token Override</button>
+    <div id="tokenWrap" class="token-row">
+      <input id="tokenInput" class="token-input" type="password" placeholder="Paste token from Studio">
+      <button id="saveTokenBtn" class="token-save" type="button">Save</button>
+    </div>
   </div>
   <script src="popup.js"></script>
 </body>

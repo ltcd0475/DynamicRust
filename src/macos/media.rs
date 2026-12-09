@@ -79,6 +79,12 @@ pub enum MediaCommand {
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
+    #[allow(dead_code)]
+    PauseSource {
+        pause_spotify: bool,
+        pause_browsers: bool,
+        clear_pin: bool,
+    },
 }
 
 enum MediaMsg {
@@ -572,7 +578,8 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
                 MediaCommand::SwitchSession(_)
                 | MediaCommand::ToggleLike
                 | MediaCommand::ToggleShuffle
-                | MediaCommand::CycleRepeat => return,
+                | MediaCommand::CycleRepeat
+                | MediaCommand::PauseSource { .. } => return,
             };
             let _ = Command::new(bin).args(&args).status();
             return;
@@ -597,7 +604,8 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         MediaCommand::SwitchSession(_)
         | MediaCommand::ToggleLike
         | MediaCommand::ToggleShuffle
-        | MediaCommand::CycleRepeat => return,
+        | MediaCommand::CycleRepeat
+        | MediaCommand::PauseSource { .. } => return,
     };
     let _ = run_osascript(&script);
 }

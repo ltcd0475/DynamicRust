@@ -80,6 +80,12 @@ pub enum MediaCommand {
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
+    #[allow(dead_code)]
+    PauseSource {
+        pause_spotify: bool,
+        pause_browsers: bool,
+        clear_pin: bool,
+    },
 }
 
 enum MediaMsg {
@@ -680,7 +686,10 @@ fn execute_mpris_cmd(
                 }
             }
         }
-        MediaCommand::ToggleLike | MediaCommand::ToggleShuffle | MediaCommand::CycleRepeat => {}
+        MediaCommand::ToggleLike
+        | MediaCommand::ToggleShuffle
+        | MediaCommand::CycleRepeat
+        | MediaCommand::PauseSource { .. } => {}
     }
 }
 

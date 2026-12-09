@@ -203,7 +203,7 @@ pub fn url_encode_component(s: &str) -> String {
 
 /// Converts fullwidth ASCII characters (`！..～`, ideographic space) to halfwidth equivalents
 /// without requiring external Unicode normalization crates.
-fn fold_fullwidth(s: &str) -> String {
+pub(crate) fn fold_fullwidth(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '\u{3000}' => ' ',
@@ -213,7 +213,7 @@ fn fold_fullwidth(s: &str) -> String {
         .collect()
 }
 
-fn norm_words(s: &str) -> String {
+pub(crate) fn norm_words(s: &str) -> String {
     fold_fullwidth(s)
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -1582,14 +1582,14 @@ impl LyricsDiskCache {
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
 #[cfg(target_os = "windows")]
-struct WinHttpClient {
+pub(crate) struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
 #[cfg(target_os = "windows")]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let session = unsafe {
             let s = WinHttpOpen(
                 w!("Rustamic/1.1.0 (https://github.com/AndrewQng/DynamicRust)"),
@@ -1638,29 +1638,40 @@ impl WinHttpClient {
     /// Performs a pooled native Win32 WinHTTP HTTPS GET with bounded retry on `429` (`Retry-After`)
     /// and `502..=504` transient upstream overloads.
     /// Returns `Ok((status_code, body))` on a clean HTTP response, or `Err(())` on network/timeout failure.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)
+        self.request_method(host, "GET", path_and_query, extra_headers, &[], 512 * 1024)
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,
         extra_headers: &str,
         body: &[u8],
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024)
+        self.request_method(host, "POST", path_and_query, extra_headers, body, 1536 * 1024)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn put(
+        &mut self,
+        host: &'static str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Result<(u32, String), ()> {
+        self.request_method(host, "PUT", path_and_query, extra_headers, body, 256 * 1024)
     }
 
     fn request_method(
         &mut self,
         host: &'static str,
-        is_post: bool,
+        method: &'static str,
         path_and_query: &str,
         extra_headers: &str,
         req_body: &[u8],
@@ -1673,7 +1684,7 @@ impl WinHttpClient {
             };
             match Self::send_on_conn(
                 conn,
-                is_post,
+                method,
                 path_and_query,
                 extra_headers,
                 req_body,
@@ -1703,7 +1714,7 @@ impl WinHttpClient {
 
     fn send_on_conn(
         conn: *mut c_void,
-        is_post: bool,
+        method: &'static str,
         path_and_query: &str,
         extra_headers: &str,
         req_body: &[u8],
@@ -1711,10 +1722,14 @@ impl WinHttpClient {
     ) -> Result<(u32, String, Option<u64>), ()> {
         unsafe {
             let wide_path = to_wide(path_and_query);
-            let method = if is_post { w!("POST") } else { w!("GET") };
+            let method_w = match method {
+                "POST" => w!("POST"),
+                "PUT" => w!("PUT"),
+                _ => w!("GET"),
+            };
             let req = WinHttpOpenRequest(
                 conn,
-                method,
+                method_w,
                 PCWSTR(wide_path.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -1830,37 +1845,48 @@ impl Drop for WinHttpClient {
 }
 
 #[cfg(not(target_os = "windows"))]
-struct WinHttpClient;
+pub(crate) struct WinHttpClient;
 
 #[cfg(not(target_os = "windows"))]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
     }
 
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, false, path_and_query, extra_headers, &[])
+        self.request_method(host, "GET", path_and_query, extra_headers, &[])
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,
         extra_headers: &str,
         body: &[u8],
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, true, path_and_query, extra_headers, body)
+        self.request_method(host, "POST", path_and_query, extra_headers, body)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn put(
+        &mut self,
+        host: &'static str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Result<(u32, String), ()> {
+        self.request_method(host, "PUT", path_and_query, extra_headers, body)
     }
 
     fn request_method(
         &mut self,
         host: &'static str,
-        is_post: bool,
+        method: &'static str,
         path_and_query: &str,
         extra_headers: &str,
         req_body: &[u8],
@@ -1882,8 +1908,8 @@ impl WinHttpClient {
                 "-w",
                 "\n%{http_code}",
             ]);
-            if is_post {
-                cmd.arg("-X").arg("POST");
+            if method != "GET" {
+                cmd.arg("-X").arg(method);
                 if let Ok(body_str) = std::str::from_utf8(req_body) {
                     cmd.arg("--data-raw").arg(body_str);
                 }
@@ -1961,8 +1987,8 @@ pub struct OfftopicSegment {
     pub video_duration: f64,
 }
 
-/// Computes the first 4 lowercase hex characters of SHA-256(input) using zero external crates.
-pub fn sha256_prefix_hex4(input: &str) -> String {
+/// Computes the raw 32-byte SHA-256 digest of `bytes` using zero external crates (FIPS 180-4).
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1979,7 +2005,6 @@ pub fn sha256_prefix_hex4(input: &str) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let bytes = input.as_bytes();
     let bit_len = (bytes.len() as u64) * 8;
     let mut msg = Vec::with_capacity((bytes.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(bytes);
@@ -2032,9 +2057,17 @@ pub fn sha256_prefix_hex4(input: &str) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-    let b0 = (h[0] >> 24) as u8;
-    let b1 = (h[0] >> 16) as u8;
-    format!("{b0:02x}{b1:02x}")
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Computes the first 4 lowercase hex characters of SHA-256(input) using zero external crates.
+pub fn sha256_prefix_hex4(input: &str) -> String {
+    let digest = sha256_bytes(input.as_bytes());
+    format!("{:02x}{:02x}", digest[0], digest[1])
 }
 
 fn title_looks_like_mv(raw_title: &str) -> bool {

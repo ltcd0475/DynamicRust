@@ -1,19 +1,19 @@
 #![allow(dead_code)]
 
+use crate::lyrics::sha256_bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:27183/callback";
 const REDIRECT_BIND: &str = "127.0.0.1:27183";
-const SCOPES: &str = "user-library-read user-library-modify user-read-currently-playing";
+const SCOPES: &str = "user-library-read user-library-modify user-read-currently-playing user-read-playback-state user-modify-playback-state";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SpotifyToken {
     access_token: String,
     refresh_token: String,
@@ -31,6 +31,17 @@ struct TokenResponse {
     expires_in: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DpapiEnvelope {
+    dpapi: String,
+}
+
+static TOKEN_CACHE: OnceLock<Mutex<Option<Option<SpotifyToken>>>> = OnceLock::new();
+
+fn token_cache() -> &'static Mutex<Option<Option<SpotifyToken>>> {
+    TOKEN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
 fn default_expires_in() -> u64 {
     3600
 }
@@ -46,30 +57,204 @@ fn token_file_path() -> PathBuf {
     crate::config::config_file_path().with_file_name("spotify_token.json")
 }
 
-fn load_token() -> Option<SpotifyToken> {
-    let path = token_file_path();
-    let meta = fs::metadata(&path).ok()?;
-    if meta.len() > 65_536 {
-        return None;
+/// Fills `buf` from the OS cryptographically-secure PRNG (`BCryptGenRandom` on Windows,
+/// `/dev/urandom` on Unix).
+pub fn csprng_fill(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
     }
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<SpotifyToken>(&content).ok()
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(buf).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-fn save_token(tok: &SpotifyToken) -> Result<(), String> {
-    let path = token_file_path();
+/// Constant-time equality check for tokens, secrets, and OAuth nonces.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_string_pretty(tok).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).map_err(|e| {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             e.to_string()
         })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plain.len()).ok()?,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .ok()?;
+        let res = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec())
+        };
+        if !out_blob.pbData.is_null() {
+            let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        }
+        res
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(cipher.len()).ok()?,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .ok()?;
+        let res = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec())
+        };
+        if !out_blob.pbData.is_null() {
+            let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        }
+        res
+    }
+}
+
+pub(crate) fn save_dpapi_secret(path: &Path, plain: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let cipher = dpapi_protect(plain).ok_or_else(|| "DPAPI encryption failed".to_string())?;
+        let env = DpapiEnvelope {
+            dpapi: base64url_encode(&cipher),
+        };
+        let out = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
+        write_secret_file_atomic(path, out.as_bytes())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        write_secret_file_atomic(path, plain)
+    }
+}
+
+pub(crate) fn load_dpapi_secret(path: &Path) -> Option<(Vec<u8>, bool)> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > 65_536 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    if let Ok(env) = serde_json::from_str::<DpapiEnvelope>(&raw) {
+        #[cfg(target_os = "windows")]
+        {
+            let cipher = base64url_decode(&env.dpapi)?;
+            let plain = dpapi_unprotect(&cipher)?;
+            Some((plain, false))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = env;
+            None
+        }
+    } else {
+        Some((raw.into_bytes(), true))
+    }
+}
+
+fn load_token_from(path: &Path) -> Option<SpotifyToken> {
+    let (plain, was_legacy_plaintext) = load_dpapi_secret(path)?;
+    let plain_str = std::str::from_utf8(&plain).ok()?;
+    let tok = serde_json::from_str::<SpotifyToken>(plain_str).ok()?;
+    if was_legacy_plaintext {
+        // Transparently migrate legacy plaintext token file from v1.7.1/v1.7.2 to DPAPI storage.
+        let _ = save_token_to(path, &tok);
+    }
+    Some(tok)
+}
+
+fn save_token_to(path: &Path, tok: &SpotifyToken) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(tok).map_err(|e| e.to_string())?;
+    save_dpapi_secret(path, json.as_bytes())
+}
+
+fn load_token() -> Option<SpotifyToken> {
+    if let Ok(g) = token_cache().lock() {
+        if let Some(ref cached) = *g {
+            return cached.clone();
+        }
+    }
+    let loaded = load_token_from(&token_file_path());
+    if let Ok(mut g) = token_cache().lock() {
+        *g = Some(loaded.clone());
+    }
+    loaded
+}
+
+fn save_token(tok: &SpotifyToken) -> Result<(), String> {
+    save_token_to(&token_file_path(), tok)?;
+    if let Ok(mut g) = token_cache().lock() {
+        *g = Some(Some(tok.clone()));
     }
     Ok(())
 }
@@ -91,92 +276,10 @@ fn verify_api_access(access_token: &str) -> Result<(), String> {
 }
 
 pub fn disconnect() {
+    if let Ok(mut g) = token_cache().lock() {
+        *g = Some(None);
+    }
     let _ = fs::remove_file(token_file_path());
-}
-
-/// Standard FIPS 180-4 SHA-256 digest.
-fn sha256_bytes(input: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((input.len() + 9 + 63) & !63);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 /// RFC 4648 URL-safe base64 without padding.
@@ -200,22 +303,66 @@ fn base64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn generate_pkce_verifier() -> String {
-    let mut entropy = [0u8; 48];
-    let t_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    for (idx, chunk) in entropy.chunks_mut(8).enumerate() {
-        let mut h = DefaultHasher::new();
-        t_unix.hash(&mut h);
-        Instant::now().hash(&mut h);
-        pid.hash(&mut h);
-        idx.hash(&mut h);
-        chunk.copy_from_slice(&h.finish().to_le_bytes());
+pub(crate) fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean = input.trim().trim_end_matches('=');
+    let bytes = clean.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let n = (val(bytes[i])? << 18)
+            | (val(bytes[i + 1])? << 12)
+            | (val(bytes[i + 2])? << 6)
+            | val(bytes[i + 3])?;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    match bytes.len() - i {
+        2 => {
+            let n = (val(bytes[i])? << 18) | (val(bytes[i + 1])? << 12);
+            out.push((n >> 16) as u8);
+        }
+        3 => {
+            let n = (val(bytes[i])? << 18) | (val(bytes[i + 1])? << 12) | (val(bytes[i + 2])? << 6);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+fn generate_csprng_token(byte_len: usize) -> String {
+    let mut entropy = vec![0u8; byte_len.max(16)];
+    if !csprng_fill(&mut entropy) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fallback = sha256_bytes(&nanos.to_le_bytes());
+        for (i, dst) in entropy.iter_mut().enumerate() {
+            *dst = fallback[i % fallback.len()];
+        }
     }
     base64url_encode(&entropy)
+}
+
+fn generate_pkce_verifier() -> String {
+    generate_csprng_token(32)
 }
 
 fn url_encode(s: &str) -> String {
@@ -255,10 +402,10 @@ fn https_request(
     use std::ffi::c_void;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-        WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -267,7 +414,7 @@ fn https_request(
 
     unsafe {
         let sess = WinHttpOpen(
-            w!("Rustamic/1.6"),
+            w!("Rustamic/1.7"),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -424,7 +571,7 @@ pub fn start_oauth_login(
     }
     let _ = std::thread::Builder::new()
         .name("spotify-oauth".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             let res = (|| -> Result<(), String> {
                 let listener = TcpListener::bind(REDIRECT_BIND).map_err(|e| e.to_string())?;
@@ -432,15 +579,15 @@ pub fn start_oauth_login(
 
                 let verifier = generate_pkce_verifier();
                 let challenge = base64url_encode(&sha256_bytes(verifier.as_bytes()));
-                let state = generate_pkce_verifier();
-                let state_short: String = state.chars().take(24).collect();
+                // Independent CSRF state nonce (never derived from code_verifier / code_challenge)
+                let state = generate_csprng_token(24);
 
                 let auth_url = format!(
                     "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&state={}&scope={}",
                     url_encode(&cid),
                     url_encode(REDIRECT_URI),
                     url_encode(&challenge),
-                    url_encode(&state_short),
+                    url_encode(&state),
                     url_encode(SCOPES),
                 );
                 open_browser_url(&auth_url);
@@ -459,7 +606,9 @@ pub fn start_oauth_login(
                             let got_state = parse_query_param(path, "state");
                             let got_code = parse_query_param(path, "code");
 
-                            let ok = got_state.as_deref() == Some(state_short.as_str())
+                            let ok = got_state
+                                .as_deref()
+                                .is_some_and(|s| ct_eq(s.as_bytes(), state.as_bytes()))
                                 && got_code.as_ref().is_some_and(|c| !c.is_empty());
                             let html = if ok {
                                 "<html><body style='font-family:sans-serif;background:#111;color:#fff;text-align:center;padding-top:60px'><h2>Connected to Rustamic!</h2><p>You can close this tab and return to Rustamic.</p></body></html>"
@@ -641,6 +790,18 @@ mod tests {
     }
 
     #[test]
+    fn pkce_verifier_uses_csprng_entropy() {
+        let v1 = generate_pkce_verifier();
+        let v2 = generate_pkce_verifier();
+        assert_eq!(v1.len(), 43);
+        assert_eq!(v2.len(), 43);
+        assert_ne!(v1, v2);
+        assert!(v1
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
     fn callback_query_parser_extracts_code_and_state() {
         let req = "/callback?code=AQBx_test_123&state=abcDEF";
         assert_eq!(parse_query_param(req, "code").as_deref(), Some("AQBx_test_123"));
@@ -659,5 +820,43 @@ mod tests {
             "spotify:episode:7a3LWj5xSFhFRYmztS8wgK"
         );
         assert_eq!(normalize_spotify_uri("   "), "");
+    }
+
+    #[test]
+    fn dpapi_spotify_token_roundtrip_and_legacy_migration() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustamic_dpapi_tok_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let path = tmp_dir.join("spotify_token.json");
+        let tok = SpotifyToken {
+            access_token: "acc_tok_secret_123".to_string(),
+            refresh_token: "ref_tok_secret_456".to_string(),
+            expires_at_unix: 4_000_000_000,
+            api_verified: true,
+        };
+        save_token_to(&path, &tok).unwrap();
+        let disk_raw = fs::read_to_string(&path).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            assert!(disk_raw.contains("\"dpapi\""));
+            assert!(!disk_raw.contains("acc_tok_secret_123"));
+            assert!(!disk_raw.contains("ref_tok_secret_456"));
+        }
+        let loaded = load_token_from(&path).unwrap();
+        assert_eq!(loaded, tok);
+
+        // Legacy plaintext JSON migrates seamlessly to DPAPI on load
+        let legacy = serde_json::to_string(&tok).unwrap();
+        fs::write(&path, legacy).unwrap();
+        let migrated = load_token_from(&path).unwrap();
+        assert_eq!(migrated, tok);
+        #[cfg(target_os = "windows")]
+        {
+            let after_raw = fs::read_to_string(&path).unwrap();
+            assert!(after_raw.contains("\"dpapi\""));
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

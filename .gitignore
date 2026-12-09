@@ -19,3 +19,4 @@ Thumbs.db
 .vscode/
 .idea/
 node_modules/
+browser-extension/bridge_token.txt

@@ -104,6 +104,11 @@ pub enum MediaCommand {
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
+    PauseSource {
+        pause_spotify: bool,
+        pause_browsers: bool,
+        clear_pin: bool,
+    },
 }
 
 enum MediaMsg {
@@ -908,6 +913,40 @@ fn execute_command(
                 }
                 handled_by_smtc = true;
             }
+            MediaCommand::PauseSource {
+                pause_spotify,
+                pause_browsers,
+                clear_pin,
+            } => {
+                if clear_pin {
+                    *pinned_app_id = None;
+                }
+                if let Ok(sessions) = collect_real_sessions(mgr) {
+                    for s in sessions {
+                        let is_playing = s
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|i| i.PlaybackStatus().ok())
+                            == Some(
+                                GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                            );
+                        if !is_playing {
+                            continue;
+                        }
+                        let app_id = s
+                            .SourceAppUserModelId()
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        let is_sp = contains_ascii_ci(&app_id, "spotify");
+                        if (is_sp && pause_spotify) || (!is_sp && pause_browsers) {
+                            if let Ok(op) = s.TryPauseAsync() {
+                                let _ = await_op(&op, Duration::from_millis(250));
+                            }
+                        }
+                    }
+                }
+                handled_by_smtc = true;
+            }
             ref other => {
                 if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_app_id, active_app_id, None) {
                     handled_by_smtc = true;
@@ -1016,7 +1055,9 @@ fn execute_command(
                                 }
                             }
                         }
-                        MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => {}
+                        MediaCommand::SwitchSession(_)
+                        | MediaCommand::ToggleLike
+                        | MediaCommand::PauseSource { .. } => {}
                     }
                 }
             }

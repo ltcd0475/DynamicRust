@@ -234,7 +234,7 @@ fn is_generic_brand_title(brand: &str, clean_tab: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(brand)
 }
 
-fn window_exe_name(hwnd: HWND) -> Option<String> {
+pub(crate) fn window_exe_name(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -263,7 +263,7 @@ fn window_exe_name(hwnd: HWND) -> Option<String> {
 
 /// Reliably restores and brings `hwnd` to the foreground even when called from a
 /// non-activating (`WS_EX_NOACTIVATE`) overlay process!
-unsafe fn bring_window_to_front(hwnd: HWND) {
+pub(crate) unsafe fn bring_window_to_front(hwnd: HWND) {
     if !IsWindow(hwnd).as_bool() {
         return;
     }
@@ -292,7 +292,7 @@ unsafe fn bring_window_to_front(hwnd: HWND) {
 
 /// Activates a browser `TabItem` UIA element using SelectionItem -> Invoke -> LegacyIAccessible fallback
 /// (covers Chrome 130+, Edge, Brave, Cốc Cốc, Firefox, Opera, Vivaldi, Zen!).
-unsafe fn activate_uia_tab(tab_el: &IUIAutomationElement) -> bool {
+pub(crate) unsafe fn activate_uia_tab(tab_el: &IUIAutomationElement) -> bool {
     if let Ok(sel) =
         tab_el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
     {
@@ -342,7 +342,10 @@ fn check_is_browser_process(hwnd: HWND) -> bool {
 
 /// Enumerates visible top-level Chromium/Firefox browser windows, filtering out Electron apps
 /// with a per-HWND cache (0 process queries on repeat calls!).
-fn collect_browser_windows(out: &mut Vec<HWND>, browser_cache: &mut HashMap<isize, bool>) {
+pub(crate) fn collect_browser_windows(
+    out: &mut Vec<HWND>,
+    browser_cache: &mut HashMap<isize, bool>,
+) {
     out.clear();
     struct Ctx<'a> {
         cls: [u16; 48],
@@ -400,8 +403,8 @@ fn collect_browser_windows(out: &mut Vec<HWND>, browser_cache: &mut HashMap<isiz
 
 /// Pre-built UIA resources + per-HWND TabStrip cache (including negative caching!) so background
 /// tab scans NEVER traverse web DOM or non-tabbed popup windows!
-struct UiaTabScanner {
-    uia: IUIAutomation,
+pub(crate) struct UiaTabScanner {
+    pub(crate) uia: IUIAutomation,
     tab_item_cond: IUIAutomationCondition,
     no_doc_walker: Option<IUIAutomationTreeWalker>,
     name_cache_req: Option<IUIAutomationCacheRequest>,
@@ -410,7 +413,7 @@ struct UiaTabScanner {
 }
 
 impl UiaTabScanner {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         unsafe {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
@@ -898,7 +901,7 @@ unsafe fn read_active_browser_youtube_video_id(
 /// Lists all UIA `TabItem` elements for a browser window, handling BOTH classic horizontal tabs
 /// AND Chrome/Edge/Brave/Zen Vertical Tabs — strictly skipping `UIA_DocumentControlTypeId` so we
 /// NEVER trigger a full-DOM UIA crawl inside Chrome/Chromium!
-unsafe fn find_browser_tab_items(
+pub(crate) unsafe fn find_browser_tab_items(
     scanner: &UiaTabScanner,
     root_el: &IUIAutomationElement,
 ) -> Option<(windows::Win32::UI::Accessibility::IUIAutomationElementArray, bool)> {
@@ -966,7 +969,7 @@ unsafe fn find_browser_tab_items(
     None
 }
 
-fn tab_item_name(tab_el: &IUIAutomationElement, use_cached: bool) -> Option<String> {
+pub(crate) fn tab_item_name(tab_el: &IUIAutomationElement, use_cached: bool) -> Option<String> {
     unsafe {
         let res = if use_cached {
             tab_el.CachedName()

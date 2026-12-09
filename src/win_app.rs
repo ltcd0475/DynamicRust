@@ -1,4 +1,4 @@
-﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
+﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, search, system, tray};
 use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
@@ -6,6 +6,7 @@ use crate::media::{MediaCommand, MediaController};
 use crate::notifications::{NotifWake, NotificationController};
 use crate::perf::{HighResTimer, PerfState};
 use crate::renderer::NativeRenderer;
+use crate::search::MusicSearchController;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -39,24 +40,25 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK, VK_SHIFT,
+    VK_SPACE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
-    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE,
+    GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE,
+    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -75,6 +77,10 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_APP_SEARCH: u32 = WM_APP + 13;
+const WM_APP_EXT_BRIDGE: u32 = WM_APP + 14;
+const WM_APP_EXT_TRACK_ENDED: u32 = WM_APP + 15;
+const HOTKEY_SEARCH_ID: i32 = 1;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -370,6 +376,9 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    search_ctrl: MusicSearchController,
+    prev_foreground_hwnd: HWND,
+    hotkey_registered: bool,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     spectrum: AudioSpectrum,
@@ -875,6 +884,25 @@ fn set_window_focusable(hwnd: HWND, focusable: bool) {
     }
 }
 
+fn sync_search_hotkey(hwnd: HWND, hotkey_cfg: &str, registered: &mut bool) {
+    unsafe {
+        if *registered {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
+            *registered = false;
+        }
+        let spec = match hotkey_cfg.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => None,
+            "alt+s" => Some((MOD_ALT | MOD_NOREPEAT, 0x53u32)),
+            "ctrl+space" => Some((MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32)),
+            "alt+space" => Some((MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32)),
+            _ => Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE.0 as u32)),
+        };
+        if let Some((mods, vk)) = spec {
+            *registered = RegisterHotKey(hwnd, HOTKEY_SEARCH_ID, mods, vk).is_ok();
+        }
+    }
+}
+
 fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
     unsafe {
         let affinity = if ghost {
@@ -1245,6 +1273,14 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 def.start_with_windows = false;
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
+                crate::spotify_auth::disconnect();
+                ctx.ui.spotify_connected = false;
+                ctx.ui.spotify_liked_local = None;
+                sync_search_hotkey(
+                    ctx.hwnd,
+                    &ctx.ui.config.search_hotkey,
+                    &mut ctx.hotkey_registered,
+                );
                 apply_ghost_mode(ctx.hwnd, false);
                 ctx.sys_ctrl
                     .active_flag
@@ -1271,53 +1307,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 sync_timers(ctx);
             }
             UiEffect::PasteFocusedField => {
-                unsafe {
-                    use windows::Win32::System::DataExchange::{
-                        CloseClipboard, GetClipboardData, OpenClipboard,
-                    };
-                    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-                    if OpenClipboard(ctx.hwnd).is_ok() {
-                        if let Ok(handle) = GetClipboardData(13) {
-                            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
-                            let ptr = GlobalLock(hmem) as *const u16;
-                            if !ptr.is_null() {
-                                let mut len = 0usize;
-                                while len < 256 && *ptr.add(len) != 0 {
-                                    len += 1;
-                                }
-                                let text =
-                                    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                                ctx.ui.paste_into_focused_field(&text);
-                                let _ = GlobalUnlock(hmem);
-                            }
-                        }
-                        let _ = CloseClipboard();
-                    }
+                if let Some(text) = search::get_clipboard_text() {
+                    ctx.ui.paste_into_focused_field(&text);
                 }
             }
             UiEffect::CopyText(text) => {
-                unsafe {
-                    use windows::Win32::Foundation::HANDLE;
-                    use windows::Win32::System::DataExchange::{
-                        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-                    };
-                    use windows::Win32::System::Memory::{
-                        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-                    };
-                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                    if OpenClipboard(ctx.hwnd).is_ok() {
-                        let _ = EmptyClipboard();
-                        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-                            let ptr = GlobalLock(hmem) as *mut u16;
-                            if !ptr.is_null() {
-                                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                                let _ = GlobalUnlock(hmem);
-                                let _ = SetClipboardData(13, HANDLE(hmem.0));
-                            }
-                        }
-                        let _ = CloseClipboard();
-                    }
-                }
+                let _ = search::set_clipboard_text(&text, ctx.hwnd.0 as isize);
             }
             UiEffect::SpotifyConnect => {
                 let cid = if ctx.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId) {
@@ -1349,6 +1344,44 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.spotify_connected = false;
                 ctx.ui.spotify_liked_local = None;
                 ctx.ui.dirty = true;
+            }
+            UiEffect::SearchMusic { query, target } => {
+                ctx.search_ctrl
+                    .request(&query, target, &ctx.ui.config.spotify_client_id);
+            }
+            UiEffect::PlaySearchedTrack {
+                track,
+                target,
+                from_playlist,
+            } => {
+                let restore = ctx.prev_foreground_hwnd.0 as isize;
+                search::play_music_track(
+                    track,
+                    target,
+                    ctx.ui.config.spotify_client_id.clone(),
+                    ctx.ui.media.browser_tab_hint.clone(),
+                    restore,
+                    from_playlist,
+                );
+            }
+            UiEffect::QueueSearchedTrack(track) => {
+                search::queue_music_track(track, ctx.ui.config.spotify_client_id.clone());
+            }
+            UiEffect::ApplySearchHotkey => {
+                sync_search_hotkey(
+                    ctx.hwnd,
+                    &ctx.ui.config.search_hotkey,
+                    &mut ctx.hotkey_registered,
+                );
+            }
+            UiEffect::OpenYtExtensionFolder => {
+                crate::browser_bridge::open_extension_folder(ctx.hwnd.0 as isize);
+            }
+            UiEffect::SavePlaylist => {
+                let _ = config::save_playlist(&ctx.ui.playlist);
+            }
+            UiEffect::PauseBrowserExtension => {
+                let _ = crate::browser_bridge::send_pause();
             }
         }
     }
@@ -1518,6 +1551,10 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let _ = SetCapture(hwnd);
             with_ctx(|ctx| {
+                let fg = GetForegroundWindow();
+                if !fg.is_invalid() && fg != ctx.hwnd {
+                    ctx.prev_foreground_hwnd = fg;
+                }
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
                 let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
                 apply_effects(ctx, eff);
@@ -1624,6 +1661,115 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            with_ctx(|ctx| {
+                if ctx.ui.search_focused {
+                    let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                    let eff = ctx.ui.on_key_down(wparam.0 as u32, ctrl, shift);
+                    apply_effects(ctx, eff);
+                    sync_timers(ctx);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_SEARCH_ID as usize {
+                with_ctx(|ctx| {
+                    if ctx.ui.search_focused {
+                        ctx.ui.search_focused = false;
+                        if !ctx.ui.hovered && !ctx.ui.config.keep_expanded {
+                            ctx.ui.expanded = false;
+                        }
+                        if ctx.ui.focused_field.is_none() {
+                            set_window_focusable(ctx.hwnd, false);
+                        }
+                        ctx.ui.dirty = true;
+                    } else {
+                        let fg = GetForegroundWindow();
+                        if !fg.is_invalid() && fg != ctx.hwnd {
+                            ctx.prev_foreground_hwnd = fg;
+                        }
+                        if !ctx.visible || ctx.hidden_by_fullscreen {
+                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                            ctx.visible = true;
+                            ctx.hidden_by_fullscreen = false;
+                        }
+                        ensure_above_taskbar(ctx.hwnd, true);
+                        arm_topmost_burst(ctx);
+                        let eff = ctx.ui.open_music_search();
+                        apply_effects(ctx, eff);
+                    }
+                    sync_timers(ctx);
+                });
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                with_ctx(|ctx| {
+                    if ctx.ui.search_focused {
+                        ctx.ui.search_focused = false;
+                        if ctx.ui.focused_field.is_none() {
+                            set_window_focusable(ctx.hwnd, false);
+                        }
+                        if !ctx.ui.hovered
+                            && !ctx.ui.settings_open
+                            && !ctx.ui.config.keep_expanded
+                            && ctx.ui.config.instant_collapse
+                        {
+                            ctx.ui.expanded = false;
+                            ctx.ui.idle_trim_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(1200));
+                        }
+                        ctx.ui.dirty = true;
+                        sync_timers(ctx);
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_SEARCH => {
+            with_ctx(|ctx| {
+                if let Ok(g) = ctx.search_ctrl.latest.lock() {
+                    let (ref q, ref tracks) = *g;
+                    if q.trim() == ctx.ui.search_query.trim() {
+                        ctx.ui.search_tracks = tracks.clone();
+                        ctx.ui.search_selected = 0;
+                        ctx.ui.search_scroll = 0;
+                        ctx.ui.search_loading = false;
+                        ctx.ui.dirty = true;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_EXT_BRIDGE => {
+            with_ctx(|ctx| {
+                ctx.ui.yt_ext_connected = crate::browser_bridge::is_client_connected();
+                ctx.ui.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_EXT_TRACK_ENDED => {
+            with_ctx(|ctx| {
+                let mut had_any = false;
+                while let Some(ended_vid) = crate::browser_bridge::pop_ended_video_id() {
+                    had_any = true;
+                    let fx = ctx.ui.on_playlist_track_ended(ended_vid.as_deref());
+                    if !fx.is_empty() {
+                        apply_effects(ctx, fx);
+                    }
+                }
+                if !had_any {
+                    let fx = ctx.ui.on_playlist_track_ended(None);
+                    if !fx.is_empty() {
+                        apply_effects(ctx, fx);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_MEDIA => {
             with_ctx(|ctx| {
                 let next_info = ctx.media_ctrl.latest.lock().ok().map(|mut m| {
@@ -1638,6 +1784,10 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.art_id = 0;
                     }
                     ctx.ui.on_media_update(info);
+                    let extra_fx = ctx.ui.take_pending_playlist_effects();
+                    if !extra_fx.is_empty() {
+                        apply_effects(ctx, extra_fx);
+                    }
                     sync_lyrics_request(ctx);
                 }
             });
@@ -1752,6 +1902,7 @@ unsafe extern "system" fn wnd_proc(
                 } else if wparam.0 == TIMER_STUDIO_HW_ID {
                     if ctx.ui.show_studio() {
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
+                        ctx.ui.yt_ext_connected = crate::browser_bridge::is_client_connected();
                         ctx.ui.dirty = true;
                     } else {
                         sync_timers(ctx);
@@ -1760,6 +1911,11 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
                     ctx.pending_gpu_trim = true;
                 } else if wparam.0 == TIMER_RAM_TRIM_ID {
+                    let ext_now = crate::browser_bridge::is_client_connected();
+                    if ctx.ui.yt_ext_connected != ext_now {
+                        ctx.ui.yt_ext_connected = ext_now;
+                        ctx.ui.dirty = true;
+                    }
                     // Gently reclaim cold OS/COM/DLL pages in the background; run full GPU trim
                     // once per idle stretch when paused/collapsed so active animations never stutter.
                     if ctx.ui.config.memory_mode != "performance" {
@@ -2200,6 +2356,24 @@ pub fn run() {
 
     // Start background native services (NON-BLOCKING startup â€” zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
+    crate::browser_bridge::register_ui_callbacks(
+        Arc::new(move || unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_EXT_BRIDGE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }),
+        Arc::new(move || unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_EXT_TRACK_ENDED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }),
+    );
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
@@ -2224,8 +2398,13 @@ pub fn run() {
         volume_latest.clone(),
         audio_devices_latest.clone(),
     );
+    let search_ctrl = search::start_music_search_service(hwnd_raw, WM_APP_SEARCH);
+    let mut hotkey_registered = false;
+    sync_search_hotkey(hwnd, &initial_cfg.search_hotkey, &mut hotkey_registered);
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
+    ui_state.playlist = config::load_playlist();
+    ui_state.yt_ext_connected = crate::browser_bridge::is_client_connected();
     ui_state.set_anchor(init_expand_up, init_align);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
@@ -2255,6 +2434,9 @@ pub fn run() {
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            search_ctrl,
+            prev_foreground_hwnd: HWND::default(),
+            hotkey_registered,
             volume_latest,
             audio_devices_latest,
             spectrum,
@@ -2552,6 +2734,7 @@ pub fn run() {
         *cell.borrow_mut() = None;
     });
     unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
         OleUninitialize();
     }
 }

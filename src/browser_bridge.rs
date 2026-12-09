@@ -1,25 +1,28 @@
 #![allow(dead_code)]
 
+use crate::spotify_auth::{csprng_fill, ct_eq, load_dpapi_secret, save_dpapi_secret};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub const BRIDGE_PORT: u16 = 27184;
 const BRIDGE_ADDR: &str = "127.0.0.1:27184";
 const MAX_STATE_AGE: Duration = Duration::from_secs(18);
 const MAX_POLL_AGE: Duration = Duration::from_secs(30);
 const LONG_POLL_WAIT: Duration = Duration::from_secs(20);
-const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_CONCURRENT_CONNS: usize = 10;
+const MAX_POLL_WAITERS: usize = 3;
 
-static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
-
-struct ConnGuard;
-impl Drop for ConnGuard {
+struct ConnGuard<'a>(&'a AtomicUsize);
+impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -41,9 +44,16 @@ pub struct BrowserMediaState {
     pub can_like: bool,
 }
 
+#[derive(Debug, Clone)]
+enum BridgeCmd {
+    Simple(String),
+    PlayUrl { url: String, source: &'static str },
+}
+
 struct BridgeState {
     seq: u64,
-    cmds: VecDeque<(u64, String)>,
+    cmds: VecDeque<(u64, BridgeCmd)>,
+    ended_video_ids: VecDeque<Option<String>>,
     media: Option<BrowserMediaState>,
     media_at: Option<Instant>,
     last_poll_at: Option<Instant>,
@@ -53,7 +63,8 @@ impl Default for BridgeState {
     fn default() -> Self {
         Self {
             seq: 0,
-            cmds: VecDeque::with_capacity(8),
+            cmds: VecDeque::with_capacity(16),
+            ended_video_ids: VecDeque::with_capacity(8),
             media: None,
             media_at: None,
             last_poll_at: None,
@@ -61,30 +72,200 @@ impl Default for BridgeState {
     }
 }
 
-struct BridgeHub {
+pub(crate) struct BridgeHub {
+    token: String,
+    session_id: String,
+    port: u16,
     mu: Mutex<BridgeState>,
     cv: Condvar,
+    active_conns: AtomicUsize,
+    poll_waiters: AtomicUsize,
+}
+
+impl BridgeHub {
+    fn new(port: u16, token: String) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            session_id: generate_random_hex_id(8),
+            port,
+            mu: Mutex::new(BridgeState::default()),
+            cv: Condvar::new(),
+            active_conns: AtomicUsize::new(0),
+            poll_waiters: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[derive(Default)]
+struct UiCallbacks {
+    on_conn_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_track_ended: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 static HUB: OnceLock<Arc<BridgeHub>> = OnceLock::new();
+static TOKEN_ONCE: OnceLock<String> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
+static UI_CALLBACKS: OnceLock<Mutex<UiCallbacks>> = OnceLock::new();
+
+fn ui_callbacks() -> &'static Mutex<UiCallbacks> {
+    UI_CALLBACKS.get_or_init(|| Mutex::new(UiCallbacks::default()))
+}
+
+fn notify_ui_conn_change() {
+    let cb = ui_callbacks()
+        .lock()
+        .ok()
+        .and_then(|g| g.on_conn_change.clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+fn notify_ui_track_ended() {
+    let cb = ui_callbacks()
+        .lock()
+        .ok()
+        .and_then(|g| g.on_track_ended.clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+fn generate_random_hex_id(byte_len: usize) -> String {
+    let mut b = vec![0u8; byte_len.max(4)];
+    if !csprng_fill(&mut b) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, dst) in b.iter_mut().enumerate() {
+            *dst = (nanos >> ((i % 16) * 8)) as u8 ^ (i as u8).wrapping_mul(37);
+        }
+    }
+    let mut s = String::with_capacity(b.len() * 2);
+    for byte in b {
+        s.push_str(&format!("{byte:02x}"));
+    }
+    s
+}
+
+fn bridge_token_store_path() -> PathBuf {
+    crate::config::config_file_path().with_file_name("bridge_token.json")
+}
+
+pub fn locate_extension_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(4) {
+            let cand = ancestor.join("browser-extension");
+            if cand.join("manifest.json").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("browser-extension");
+        if cand.join("manifest.json").is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let cand = Path::new(manifest_dir).join("browser-extension");
+        if cand.join("manifest.json").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn sync_token_to_extension_dir(token: &str) {
+    if let Some(ext_dir) = locate_extension_dir() {
+        let p = ext_dir.join("bridge_token.txt");
+        let existing = std::fs::read_to_string(&p).unwrap_or_default();
+        if existing.trim() != token {
+            let _ = std::fs::write(&p, token);
+        }
+    }
+}
+
+fn load_or_create_bridge_token() -> String {
+    let path = bridge_token_store_path();
+    if let Some((plain, was_legacy)) = load_dpapi_secret(&path) {
+        let tok = String::from_utf8_lossy(&plain).trim().to_string();
+        if tok.len() >= 24 && tok.chars().all(|c| c.is_ascii_alphanumeric()) {
+            if was_legacy {
+                let _ = save_dpapi_secret(&path, tok.as_bytes());
+            }
+            sync_token_to_extension_dir(&tok);
+            return tok;
+        }
+    }
+    let tok = generate_random_hex_id(24);
+    let _ = save_dpapi_secret(&path, tok.as_bytes());
+    sync_token_to_extension_dir(&tok);
+    tok
+}
+
+/// Returns the per-install localhost bridge Bearer token (syncing `bridge_token.txt` into
+/// `browser-extension/` on first access).
+pub fn bridge_token() -> &'static str {
+    TOKEN_ONCE.get_or_init(load_or_create_bridge_token).as_str()
+}
 
 fn hub() -> &'static Arc<BridgeHub> {
-    HUB.get_or_init(|| {
-        Arc::new(BridgeHub {
-            mu: Mutex::new(BridgeState::default()),
-            cv: Condvar::new(),
-        })
-    })
+    HUB.get_or_init(|| BridgeHub::new(BRIDGE_PORT, bridge_token().to_string()))
+}
+
+pub fn register_ui_callbacks(
+    on_conn_change: Arc<dyn Fn() + Send + Sync>,
+    on_track_ended: Arc<dyn Fn() + Send + Sync>,
+) {
+    if let Ok(mut g) = ui_callbacks().lock() {
+        g.on_conn_change = Some(on_conn_change);
+        g.on_track_ended = Some(on_track_ended);
+    }
 }
 
 pub fn start(on_state_change: Arc<dyn Fn() + Send + Sync>) {
+    let h = hub().clone();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("browser-bridge".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || run_server(on_state_change));
+            .stack_size(512 * 1024)
+            .spawn(move || run_server(h, BRIDGE_ADDR, on_state_change, true));
     });
+}
+
+pub fn open_extension_folder(owner_hwnd_raw: isize) {
+    let tok = bridge_token();
+    sync_token_to_extension_dir(tok);
+    let _ = crate::search::set_clipboard_text(tok, owner_hwnd_raw);
+    let Some(dir) = locate_extension_dir() else {
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide_op: Vec<u16> = "open\0".encode_utf16().collect();
+        let wide_dir: Vec<u16> = dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                PCWSTR(wide_op.as_ptr()),
+                PCWSTR(wide_dir.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = dir;
 }
 
 pub fn live_state() -> Option<BrowserMediaState> {
@@ -105,8 +286,7 @@ pub fn is_client_connected() -> bool {
         .is_some_and(|at| at.elapsed() <= MAX_POLL_AGE)
 }
 
-pub fn send_command(cmd: &str) -> bool {
-    let h = hub();
+fn push_cmd_on_hub(h: &Arc<BridgeHub>, cmd: BridgeCmd) -> bool {
     let Ok(mut g) = h.mu.lock() else {
         return false;
     };
@@ -118,9 +298,47 @@ pub fn send_command(cmd: &str) -> bool {
     if g.cmds.len() >= 16 {
         g.cmds.pop_front();
     }
-    g.cmds.push_back((seq, cmd.to_string()));
+    g.cmds.push_back((seq, cmd));
     h.cv.notify_all();
     connected
+}
+
+pub fn send_command(cmd: &str) -> bool {
+    push_cmd_on_hub(hub(), BridgeCmd::Simple(cmd.to_string()))
+}
+
+pub fn try_play_url(url: &str, prefer_ytm: bool) -> bool {
+    if !url.starts_with("https://music.youtube.com/")
+        && !url.starts_with("https://www.youtube.com/")
+    {
+        return false;
+    }
+    let h = hub();
+    if !is_client_connected() {
+        return false;
+    }
+    let source = if prefer_ytm { "ytm" } else { "youtube" };
+    push_cmd_on_hub(
+        h,
+        BridgeCmd::PlayUrl {
+            url: url.to_string(),
+            source,
+        },
+    )
+}
+
+pub fn send_pause() -> bool {
+    if !is_client_connected() {
+        return false;
+    }
+    send_command("pause")
+}
+
+pub fn pop_ended_video_id() -> Option<Option<String>> {
+    hub().mu
+        .lock()
+        .ok()
+        .and_then(|mut g| g.ended_video_ids.pop_front())
 }
 
 fn is_origin_allowed(origin_header: Option<&str>) -> bool {
@@ -136,12 +354,12 @@ fn is_origin_allowed(origin_header: Option<&str>) -> bool {
         || o.starts_with("extension://")
 }
 
-fn is_host_allowed(host_header: Option<&str>) -> bool {
+fn is_host_allowed(host_header: Option<&str>, port: u16) -> bool {
     let Some(raw) = host_header else {
         return true;
     };
     let h = raw.trim().to_ascii_lowercase();
-    h == "127.0.0.1:27184" || h == "127.0.0.1"
+    h == format!("127.0.0.1:{port}") || h == "127.0.0.1"
 }
 
 fn parse_poll_after(path: &str) -> u64 {
@@ -166,7 +384,7 @@ fn write_http_response(
 ) {
     let cors_hdr = match allowed_origin {
         Some(o) if !o.trim().is_empty() => format!(
-            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n",
             o.trim()
         ),
         _ => String::new(),
@@ -179,39 +397,116 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
-fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + Sync>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut req_bytes: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
 
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
-    let mut lines = head.lines();
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    while header_end.is_none() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let Ok(n) = stream.read(&mut chunk) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        req_bytes.extend_from_slice(&chunk[..n]);
+        header_end = find_header_end(&req_bytes);
+        if req_bytes.len() >= 8192 && header_end.is_none() {
+            return None;
+        }
+    }
 
-    let mut origin: Option<&str> = None;
-    let mut host: Option<&str> = None;
-    let mut content_len: usize = 0;
-    for line in lines {
+    let hdr_end = header_end?;
+    let hdr_str = std::str::from_utf8(&req_bytes[..hdr_end]).ok()?;
+    let mut content_len = 0usize;
+    for line in hdr_str.split("\r\n").skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("Origin") {
-                origin = Some(v.trim());
-            } else if k.eq_ignore_ascii_case("Host") {
-                host = Some(v.trim());
-            } else if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(16_384);
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                content_len = v.trim().parse::<usize>().ok()?.min(16_384);
+                break;
             }
         }
     }
 
-    if !is_host_allowed(host) || !is_origin_allowed(origin) {
+    let total_needed = hdr_end + 4 + content_len;
+    while req_bytes.len() < total_needed {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let Ok(n) = stream.read(&mut chunk) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        req_bytes.extend_from_slice(&chunk[..n]);
+    }
+    req_bytes.truncate(total_needed);
+    Some(req_bytes)
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    h: &Arc<BridgeHub>,
+    on_state_change: &Arc<dyn Fn() + Send + Sync>,
+    fire_ui_callbacks: bool,
+) {
+    let Some(req_bytes) = read_http_request(&mut stream) else {
+        return;
+    };
+    let Some(hdr_end) = find_header_end(&req_bytes) else {
+        write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#, None);
+        return;
+    };
+    let Ok(head) = std::str::from_utf8(&req_bytes[..hdr_end]) else {
+        write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#, None);
+        return;
+    };
+    let body_bytes = &req_bytes[hdr_end + 4..];
+
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or(target);
+
+    let mut origin: Option<&str> = None;
+    let mut host: Option<&str> = None;
+    let mut auth_bearer: Option<&str> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("Origin") {
+                origin = Some(vt);
+            } else if kt.eq_ignore_ascii_case("Host") {
+                host = Some(vt);
+            } else if kt.eq_ignore_ascii_case("Authorization") {
+                if let Some(rest) = vt
+                    .strip_prefix("Bearer ")
+                    .or_else(|| vt.strip_prefix("bearer "))
+                {
+                    auth_bearer = Some(rest.trim());
+                }
+            }
+        }
+    }
+
+    if !is_host_allowed(host, h.port) || !is_origin_allowed(origin) {
         write_http_response(&mut stream, "403 Forbidden", r#"{"ok":false}"#, None);
         return;
     }
@@ -221,21 +516,69 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         return;
     }
 
-    if method.eq_ignore_ascii_case("GET") && path.starts_with("/status") {
-        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#, origin);
+    let authed = auth_bearer.is_some_and(|tok| ct_eq(tok.as_bytes(), h.token.as_bytes()));
+    if !authed {
+        write_http_response(&mut stream, "401 Unauthorized", r#"{"ok":false}"#, origin);
         return;
     }
 
-    if method.eq_ignore_ascii_case("GET") && path.starts_with("/poll") {
-        let after = parse_poll_after(path);
-        let h = hub();
+    if path == "/status" || path == "/ping" {
+        if !method.eq_ignore_ascii_case("GET") {
+            write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false}"#,
+                origin,
+            );
+            return;
+        }
+        let body = serde_json::json!({
+            "ok": true,
+            "app": "rustamic",
+            "sessionId": h.session_id,
+        })
+        .to_string();
+        write_http_response(&mut stream, "200 OK", &body, origin);
+        return;
+    }
+
+    if path == "/poll" {
+        if !method.eq_ignore_ascii_case("GET") {
+            write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false}"#,
+                origin,
+            );
+            return;
+        }
+        if h.poll_waiters.fetch_add(1, Ordering::AcqRel) >= MAX_POLL_WAITERS {
+            h.poll_waiters.fetch_sub(1, Ordering::AcqRel);
+            write_http_response(
+                &mut stream,
+                "429 Too Many Requests",
+                r#"{"ok":false}"#,
+                origin,
+            );
+            return;
+        }
+        let _waiter_guard = ConnGuard(&h.poll_waiters);
+
+        let after = parse_poll_after(target);
         let mut g = match h.mu.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        let was_connected = g
+            .last_poll_at
+            .is_some_and(|at| at.elapsed() <= MAX_POLL_AGE);
         g.last_poll_at = Some(Instant::now());
+        if !was_connected && fire_ui_callbacks {
+            notify_ui_conn_change();
+        }
         if g.seq <= after {
-            let (guard, _) = match h.cv.wait_timeout_while(g, LONG_POLL_WAIT, |st| st.seq <= after) {
+            let (guard, _) = match h.cv.wait_timeout_while(g, LONG_POLL_WAIT, |st| st.seq <= after)
+            {
                 Ok(res) => res,
                 Err(_) => return,
             };
@@ -243,37 +586,55 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         }
         g.last_poll_at = Some(Instant::now());
         let next_cmd = g.cmds.iter().find(|(s, _)| *s > after).cloned();
-        let (resp_seq, cmd_json) = if let Some((s, c)) = next_cmd {
-            (s, format!("\"{c}\""))
-        } else {
-            (g.seq, "null".to_string())
-        };
+        let cur_seq = g.seq;
         drop(g);
-        let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json}}}"#);
-        write_http_response(&mut stream, "200 OK", &json, origin);
+
+        let resp_val = match next_cmd {
+            Some((s, BridgeCmd::Simple(cmd))) => serde_json::json!({
+                "seq": s,
+                "sessionId": h.session_id,
+                "cmd": cmd,
+            }),
+            Some((s, BridgeCmd::PlayUrl { url, source })) => serde_json::json!({
+                "seq": s,
+                "sessionId": h.session_id,
+                "cmd": "play_url",
+                "url": url,
+                "source": source,
+            }),
+            None => serde_json::json!({
+                "seq": cur_seq,
+                "sessionId": h.session_id,
+                "cmd": Value::Null,
+            }),
+        };
+        write_http_response(&mut stream, "200 OK", &resp_val.to_string(), origin);
         return;
     }
 
-    if method.eq_ignore_ascii_case("POST") && path.starts_with("/state") {
-        let mut body_bytes = body_part.as_bytes().to_vec();
-        while body_bytes.len() < content_len {
-            let mut extra = [0u8; 2048];
-            let Ok(m) = stream.read(&mut extra) else {
-                break;
-            };
-            if m == 0 {
-                break;
-            }
-            body_bytes.extend_from_slice(&extra[..m]);
+    if path == "/state" {
+        if !method.eq_ignore_ascii_case("POST") {
+            write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false}"#,
+                origin,
+            );
+            return;
         }
-        if let Ok(parsed) = serde_json::from_slice::<BrowserMediaState>(&body_bytes) {
-            let h = hub();
+        if let Ok(parsed) = serde_json::from_slice::<BrowserMediaState>(body_bytes) {
             if let Ok(mut g) = h.mu.lock() {
+                let was_connected = g
+                    .last_poll_at
+                    .is_some_and(|at| at.elapsed() <= MAX_POLL_AGE);
                 let changed = g.media.as_ref() != Some(&parsed);
                 g.media = Some(parsed);
                 g.media_at = Some(Instant::now());
                 g.last_poll_at = Some(Instant::now());
                 drop(g);
+                if !was_connected && fire_ui_callbacks {
+                    notify_ui_conn_change();
+                }
                 if changed {
                     on_state_change();
                 }
@@ -285,40 +646,142 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         return;
     }
 
+    if path == "/ended" {
+        if !method.eq_ignore_ascii_case("POST") {
+            write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false}"#,
+                origin,
+            );
+            return;
+        }
+        let ended_vid = serde_json::from_slice::<Value>(body_bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("videoId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| crate::search::is_valid_yt_video_id(id))
+                    .map(str::to_string)
+            });
+        if let Ok(mut g) = h.mu.lock() {
+            if g.ended_video_ids.len() >= 16 {
+                g.ended_video_ids.pop_front();
+            }
+            g.ended_video_ids.push_back(ended_vid);
+            g.last_poll_at = Some(Instant::now());
+        }
+        if fire_ui_callbacks {
+            notify_ui_track_ended();
+        }
+        write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#, origin);
+        return;
+    }
+
     write_http_response(&mut stream, "404 Not Found", r#"{"ok":false}"#, origin);
 }
 
-fn run_server(on_state_change: Arc<dyn Fn() + Send + Sync>) {
-    let Ok(listener) = TcpListener::bind(BRIDGE_ADDR) else {
-        return;
-    };
+fn spawn_accept_loop(
+    listener: TcpListener,
+    h: Arc<BridgeHub>,
+    on_state_change: Arc<dyn Fn() + Send + Sync>,
+    fire_ui_callbacks: bool,
+) {
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             break;
         };
-        if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+        if h.active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
+            h.active_conns.fetch_sub(1, Ordering::AcqRel);
             drop(stream);
             continue;
         }
-        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+        let hub_c = h.clone();
         let cb = on_state_change.clone();
         if std::thread::Builder::new()
             .name("bridge-req".to_string())
-            .stack_size(128 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
-                let _guard = ConnGuard;
-                handle_client(stream, cb);
+                let _guard = ConnGuard(&hub_c.active_conns);
+                handle_client(stream, &hub_c, &cb, fire_ui_callbacks);
             })
             .is_err()
         {
-            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+            h.active_conns.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+fn run_server(
+    h: Arc<BridgeHub>,
+    addr: &str,
+    on_state_change: Arc<dyn Fn() + Send + Sync>,
+    fire_ui_callbacks: bool,
+) {
+    let Ok(listener) = TcpListener::bind(addr) else {
+        return;
+    };
+    spawn_accept_loop(listener, h, on_state_change, fire_ui_callbacks);
+}
+
+#[cfg(test)]
+pub(crate) fn start_test_server(token: String) -> (u16, Arc<BridgeHub>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = BridgeHub::new(port, token);
+    let hc = h.clone();
+    let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let _ = std::thread::Builder::new()
+        .name("bridge-test-srv".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || spawn_accept_loop(listener, hc, cb, false));
+    (port, h)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn http_call(
+        port: u16,
+        method: &str,
+        path: &str,
+        host: &str,
+        origin: Option<&str>,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+        if let Some(o) = origin {
+            req.push_str(&format!("Origin: {o}\r\n"));
+        }
+        if let Some(t) = token {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (code, resp_body.to_string())
+    }
 
     #[test]
     fn parse_poll_after_extracts_seq() {
@@ -342,10 +805,127 @@ mod tests {
 
     #[test]
     fn host_guard_blocks_dns_rebinding() {
-        assert!(is_host_allowed(Some("127.0.0.1:27184")));
-        assert!(is_host_allowed(Some("127.0.0.1")));
-        assert!(is_host_allowed(None));
-        assert!(!is_host_allowed(Some("evil.attacker.com:27184")));
-        assert!(!is_host_allowed(Some("localhost:27184")));
+        assert!(is_host_allowed(Some("127.0.0.1:27184"), 27184));
+        assert!(is_host_allowed(Some("127.0.0.1"), 27184));
+        assert!(is_host_allowed(None, 27184));
+        assert!(!is_host_allowed(Some("evil.attacker.com:27184"), 27184));
+        assert!(!is_host_allowed(Some("localhost:27184"), 27184));
+    }
+
+    #[test]
+    fn bridge_enforces_security_and_delivers_commands_and_ended_video_id() {
+        let tok = "test_unified_bridge_token_0123456789AB".to_string();
+        let (port, hub) = start_test_server(tok.clone());
+        let host = format!("127.0.0.1:{port}");
+
+        // Reject missing token (401), evil Host (403), evil Origin (403), GET /ended (405)
+        assert_eq!(http_call(port, "GET", "/status", &host, None, None, "").0, 401);
+        assert_eq!(
+            http_call(port, "GET", "/status", "evil.example:27184", None, Some(&tok), "").0,
+            403
+        );
+        assert_eq!(
+            http_call(
+                port,
+                "GET",
+                "/status",
+                &host,
+                Some("https://evil.example"),
+                Some(&tok),
+                ""
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            http_call(
+                port,
+                "GET",
+                "/ended",
+                &host,
+                Some("chrome-extension://ext"),
+                Some(&tok),
+                ""
+            )
+            .0,
+            405
+        );
+
+        // Authorized GET /status returns boot sessionId
+        let (st_code, st_body) = http_call(
+            port,
+            "GET",
+            "/status",
+            &host,
+            Some("chrome-extension://ext"),
+            Some(&tok),
+            "",
+        );
+        assert_eq!(st_code, 200);
+        assert!(st_body.contains("\"sessionId\""));
+
+        // Queue play_url and pause commands, poll sequentially
+        let _ = push_cmd_on_hub(
+            &hub,
+            BridgeCmd::PlayUrl {
+                url: "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                source: "ytm",
+            },
+        );
+        let (p1_code, p1_body) = http_call(
+            port,
+            "GET",
+            "/poll?after=0",
+            &host,
+            Some("chrome-extension://ext"),
+            Some(&tok),
+            "",
+        );
+        assert_eq!(p1_code, 200);
+        assert!(p1_body.contains("\"cmd\":\"play_url\""));
+        assert!(p1_body.contains("dQw4w9WgXcQ"));
+
+        assert!(push_cmd_on_hub(&hub, BridgeCmd::Simple("pause".to_string())));
+        let (p2_code, p2_body) = http_call(
+            port,
+            "GET",
+            "/poll?after=1",
+            &host,
+            Some("chrome-extension://ext"),
+            Some(&tok),
+            "",
+        );
+        assert_eq!(p2_code, 200);
+        assert!(p2_body.contains("\"cmd\":\"pause\""));
+
+        // POST /state stores live BrowserMediaState on hub
+        let state_json = r#"{"source":"ytmusic","shuffle":true,"repeat":1,"liked":true,"can_shuffle":true,"can_repeat":true,"can_like":true}"#;
+        let (st2_code, _) = http_call(
+            port,
+            "POST",
+            "/state",
+            &host,
+            Some("chrome-extension://ext"),
+            Some(&tok),
+            state_json,
+        );
+        assert_eq!(st2_code, 200);
+        assert!(hub.mu.lock().unwrap().media.as_ref().unwrap().can_like);
+
+        // POST /ended validates 11-char YouTube videoId
+        let (end_code, _) = http_call(
+            port,
+            "POST",
+            "/ended",
+            &host,
+            Some("chrome-extension://ext"),
+            Some(&tok),
+            r#"{"videoId":"dQw4w9WgXcQ"}"#,
+        );
+        assert_eq!(end_code, 200);
+        assert_eq!(
+            hub.mu.lock().unwrap().ended_video_ids.pop_front(),
+            Some(Some("dQw4w9WgXcQ".to_string()))
+        );
     }
 }

@@ -1,5 +1,6 @@
 (() => {
   const host = location.hostname.toLowerCase();
+  const isYtSite = host.includes('youtube.com');
 
   function isPressed(el) {
     if (!el) return false;
@@ -14,6 +15,30 @@
     if (!el) return false;
     el.click();
     return true;
+  }
+
+  function pauseMediaElements() {
+    let pausedAny = false;
+    for (const el of document.querySelectorAll('video, audio')) {
+      try {
+        if (!el.paused) {
+          el.pause();
+          pausedAny = true;
+        }
+      } catch {
+        // Ignore cross-origin or detached media nodes
+      }
+    }
+    return pausedAny;
+  }
+
+  function currentYtVideoId() {
+    try {
+      const vid = new URLSearchParams(location.search).get('v') || '';
+      return /^[A-Za-z0-9_-]{11}$/.test(vid) ? vid : null;
+    } catch {
+      return null;
+    }
   }
 
   function getSpotifyState() {
@@ -208,6 +233,11 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type !== 'rustamic-cmd') return false;
+    if (msg.cmd === 'pause') {
+      const paused = pauseMediaElements();
+      sendResponse({ ok: paused });
+      return true;
+    }
     const st = readSiteState();
     if (!st) {
       sendResponse({ ok: false });
@@ -230,6 +260,41 @@
     sendResponse({ ok });
     return true;
   });
+
+  if (isYtSite) {
+    let lastEndedAt = 0;
+    document.addEventListener(
+      'ended',
+      (e) => {
+        const vid = e?.target;
+        if (!(vid instanceof HTMLVideoElement)) return;
+        const player = vid.closest('.html5-video-player');
+        if (
+          player &&
+          (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'))
+        ) {
+          return;
+        }
+        const mainVideo = document.querySelector('video.html5-main-video');
+        if (mainVideo && vid !== mainVideo) return;
+        const dur = Number.isFinite(vid.duration) ? vid.duration : 0;
+        if (dur > 0 && dur < 12) return;
+        if (vid.loop) return;
+        const now = Date.now();
+        if (now - lastEndedAt < 1500) return;
+        lastEndedAt = now;
+        try {
+          void chrome.runtime.sendMessage({
+            type: 'rustamic-ended',
+            videoId: currentYtVideoId(),
+          });
+        } catch {
+          // Ignore extension context invalidation
+        }
+      },
+      true
+    );
+  }
 
   let debounceTimer = null;
   const observer = new MutationObserver(() => {

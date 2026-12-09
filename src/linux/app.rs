@@ -553,7 +553,14 @@ impl CoreRuntime {
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
                 | UiEffect::SpotifyConnect
-                | UiEffect::SpotifyDisconnect => {}
+                | UiEffect::SpotifyDisconnect
+                | UiEffect::SearchMusic { .. }
+                | UiEffect::PlaySearchedTrack { .. }
+                | UiEffect::QueueSearchedTrack(_)
+                | UiEffect::ApplySearchHotkey
+                | UiEffect::OpenYtExtensionFolder
+                | UiEffect::SavePlaylist
+                | UiEffect::PauseBrowserExtension => {}
             }
         }
     }
